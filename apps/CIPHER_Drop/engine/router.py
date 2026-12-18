@@ -220,9 +220,14 @@ def convert_single_file(src_path: str, target_id: str) -> dict[str, Any]:
             return convert_svg_to_ai(src_path, out_path)
         if src_fmt in IMAGE_FORMATS:
             return convert_image_to_ai(src_path, out_path)
+        docx_fix_map = None
+        if src_fmt == "docx":
+            from .arabic_ocr import build_docx_arabic_fix_map
+
+            docx_fix_map = build_docx_arabic_fix_map(src_path)
         with tempfile.TemporaryDirectory(prefix="cdrop_ai_") as tmp:
             pdf = _to_temp_vector_pdf(src_path, src_fmt, tmp)
-            return convert_pdf_to_ai(pdf, out_path)
+            return convert_pdf_to_ai(pdf, out_path, docx_fix_map=docx_fix_map)
 
     # 4. Target = Excel (.xlsx) — 100% Editable Tables!
     if tgt == "xlsx":

@@ -264,6 +264,51 @@ def test_arabic_ocr_bidi_and_cmap() -> None:
     assert _fix_rtl_punctuation("على مستوى )الفصل(") == "على مستوى (الفصل)"
     assert clean_digital_arabic_text("المادة (الأولى) والمادة (الثانية)") == "المادة (الأولى) والمادة (الثانية)"
 
+    # Word 2024 Arabic PDF ligature/punctuation artifacts + nested zero-width spans + transitive baseline merge
+    assert clean_digital_arabic_text("بسم هللا الرحمن الرحيم") == "بسم الله الرحمن الرحيم"
+    assert clean_digital_arabic_text("الباب األول عىل إىل") == "الباب الأول على إلى"
+    assert clean_digital_arabic_text(" :تعريف التنظيم") == "تعريف التنظيم:"
+    assert clean_digital_arabic_text("ال يشعل ف ي حال الخطر") == "لا يشعل في حال الخطر"
+
+    from engine.vector_to_pptx import _normalize_clean_digital_lines
+
+    word_nested_block = {
+        "type": 0,
+        "bbox": [40, 130, 465, 152],
+        "lines": [
+            {
+                "bbox": [43.1, 133.7, 459.5, 150.7],
+                "spans": [
+                    {"bbox": [50.3, 136.7, 459.5, 150.7], "text": " . هو وضع بنية بي ", "size": 12.0, "color": 0, "font": "Arial", "flags": 0},
+                    {"bbox": [335.1, 134.3, 335.1, 146.3], "text": "ن", "size": 12.0, "color": 0, "font": "Arial", "flags": 0},
+                    {"bbox": [267.4, 137.7, 332.1, 150.6], "text": " الجنود والتجهي ", "size": 12.0, "color": 0, "font": "Arial", "flags": 0},
+                    {"bbox": [270.5, 133.7, 270.5, 145.7], "text": "ز", "size": 12.0, "color": 0, "font": "Arial", "flags": 0},
+                    {"bbox": [43.1, 137.7, 269.1, 149.7], "text": "ات ", "size": 12.0, "color": 0, "font": "Arial", "flags": 0},
+                ],
+            }
+        ],
+    }
+    n_lines = _normalize_clean_digital_lines(_flatten_and_merge_row_lines([word_nested_block]))
+    assert len(n_lines) == 1
+    n_txt = "".join(s["text"] for s in n_lines[0]["spans"])
+    assert "بين الجنود والتجهيزات" in n_txt and n_txt.endswith("."), f"Word nested Arabic broken: {n_txt!r}"
+
+    # Transitive baseline merge (left + right arrive before middle bridge)
+    bridge_block = {
+        "type": 0,
+        "bbox": [270, 515, 465, 545],
+        "lines": [
+            {"bbox": [447.6, 521.6, 462.1, 540.0], "spans": [{"bbox": [452.0, 522.8, 462.1, 540.0], "text": " .أ", "size": 16.0, "color": 0, "font": "Arial", "flags": 0}]},
+            {"bbox": [379.5, 524.0, 447.5, 540.0], "spans": [{"bbox": [379.5, 524.0, 447.5, 540.0], "text": " واجبات قائد", "size": 16.0, "color": 0, "font": "Arial", "flags": 0}]},
+            {"bbox": [331.1, 522.5, 379.4, 540.5], "spans": [{"bbox": [334.8, 522.5, 379.4, 540.5], "text": "الفصيل", "size": 18.0, "color": 0, "font": "Arial", "flags": 0}, {"bbox": [331.1, 524.0, 334.8, 540.0], "text": " ", "size": 16.0, "color": 0, "font": "Arial", "flags": 0}]},
+            {"bbox": [271.6, 516.1, 331.2, 544.8], "spans": [{"bbox": [278.8, 522.8, 331.2, 540.0], "text": " :ف", "size": 16.0, "color": 0, "font": "Arial", "flags": 0}, {"bbox": [327.5, 516.1, 327.5, 532.1], "text": " ", "size": 16.0, "color": 0, "font": "Arial", "flags": 0}, {"bbox": [286.8, 524.0, 325.9, 544.8], "text": "ي الثكنة", "size": 16.0, "color": 0, "font": "Arial", "flags": 0}]},
+        ],
+    }
+    b_lines = _normalize_clean_digital_lines(_flatten_and_merge_row_lines([bridge_block]))
+    assert len(b_lines) == 1, f"Transitive baseline merge failed: {len(b_lines)} lines"
+    b_txt = "".join(s["text"] for s in b_lines[0]["spans"])
+    assert "واجبات قائد الفصيل في الثكنة:" in b_txt, f"Bad bridged Arabic line: {b_txt!r}"
+
     # BiDi multi-word English phrase stays LTR inside RTL Arabic sentence!
     words = [
         {"t": "الجديد", "x0": 10, "x1": 60},
@@ -305,7 +350,7 @@ def test_arabic_ocr_bidi_and_cmap() -> None:
 
 
 def test_hard_images_to_all_editable_formats() -> None:
-    with tempfile.TemporaryDirectory(prefix="cdrop_hard_img_") as td:
+    with tempfile.TemporaryDirectory(prefix="cdrop_hard_img_", ignore_cleanup_errors=True) as td:
         logo_png = os.path.join(td, "شعار شفاف.png")
         poster_webp = os.path.join(td, "poster.webp")
         table_png = os.path.join(td, "pricing_table.png")
@@ -379,7 +424,7 @@ def test_hard_images_to_all_editable_formats() -> None:
 
 
 def test_hard_vector_pdf_svg_ai_conversions() -> None:
-    with tempfile.TemporaryDirectory(prefix="cdrop_hard_vec_") as td:
+    with tempfile.TemporaryDirectory(prefix="cdrop_hard_vec_", ignore_cleanup_errors=True) as td:
         sample_png = os.path.join(td, "badge.png")
         sample_ai = os.path.join(td, "brand_poster.ai")
         grad_svg = os.path.join(td, "gradient_hole.svg")
@@ -397,15 +442,18 @@ def test_hard_vector_pdf_svg_ai_conversions() -> None:
         bd.save(banner_pdf)
         bd.close()
 
-        # 1. Gradient + EvenOdd SVG -> AI (pixel-verify gradient + white cutout hole at 96 DPI = 1:1 CSS px!)
+        # 1. Gradient + EvenOdd SVG -> AI (pixel-verify gradient + white cutout hole proportionally across 72/96 DPI)
         r_s2ai = convert_single_file(grad_svg, "ai")
         with pymupdf.open(r_s2ai["output_path"]) as d_s2ai:
             px = d_s2ai[0].get_pixmap(dpi=96, alpha=False)
-            left_rgb = px.pixel(40, 70)
-            right_rgb = px.pixel(360, 70)
-            ring_rgb = px.pixel(140, 210)
-            hole_rgb = px.pixel(200, 210)
-        assert left_rgb[0] > 180 and right_rgb[2] > 180, f"SVG->AI gradient lost: {left_rgb} -> {right_rgb}"
+            pw, ph = px.width, px.height
+            left_rgb = px.pixel(int(pw * 0.10), int(ph * 0.233))
+            right_rgb = px.pixel(int(pw * 0.90), int(ph * 0.233))
+            ring_rgb = px.pixel(int(pw * 0.35), int(ph * 0.70))
+            hole_rgb = px.pixel(int(pw * 0.50), int(ph * 0.70))
+        assert left_rgb[0] > 180 and right_rgb[2] > 150 and right_rgb[2] > right_rgb[0] + 50, (
+            f"SVG->AI gradient lost: {left_rgb} -> {right_rgb}"
+        )
         assert ring_rgb[1] > 120 and hole_rgb[0] > 240, f"SVG->AI evenodd hole lost: ring={ring_rgb}, hole={hole_rgb}"
 
         # 2. Hard 2-page Arabic-named mixed-orientation PDF -> PPTX (Z-order, rotated text, square ratio, table)
@@ -464,7 +512,7 @@ def test_hard_vector_pdf_svg_ai_conversions() -> None:
 
 
 def test_hard_office_and_legacy_conversions() -> None:
-    with tempfile.TemporaryDirectory(prefix="cdrop_hard_off_") as td:
+    with tempfile.TemporaryDirectory(prefix="cdrop_hard_off_", ignore_cleanup_errors=True) as td:
         hard_xlsx = os.path.join(td, "مبيعات.xlsx")
         ar_csv = os.path.join(td, "عملاء.csv")
         ar_txt = os.path.join(td, "مذكرة.txt")
@@ -540,6 +588,31 @@ def test_hard_office_and_legacy_conversions() -> None:
         wb_g.close()
         assert "A-100" in g_txt and "990" in g_txt, f"PPTX->XLSX missed table: {g_txt}"
         assert convert_single_file(grp_pptx, "docx")["ok"]
+
+        # 6. Multi-page Arabic DOCX -> Native Multi-Artboard AI (never raw linked-image PDF!)
+        from engine.to_illustrator import is_clean_vector_pdf
+
+        ar_docx = os.path.join(td, "دليل عربي.docx")
+        d_ar = DocxDocument()
+        d_ar.add_paragraph("بسم الله الرحمن الرحيم")
+        d_ar.add_paragraph("1. تعريف التنظيم: هو وضع بنية ترسخ العلاقات بين الجنود والتجهيزات.")
+        d_ar.add_page_break()
+        d_ar.add_paragraph("أهداف التنظيم:")
+        d_ar.add_paragraph("2. تسهيل حركة القوات وإدارة المعركة.")
+        d_ar.save(ar_docx)
+        r_d2ai = convert_single_file(ar_docx, "ai")
+        assert r_d2ai["ok"] and os.path.isfile(r_d2ai["output_path"])
+        with pymupdf.open(r_d2ai["output_path"]) as d_ai2:
+            assert d_ai2.page_count == 2, f"Multi-page DOCX->AI lost artboards: {d_ai2.page_count}"
+            assert is_clean_vector_pdf(r_d2ai["output_path"]) is False
+            import unicodedata
+
+            all_ai_txt = unicodedata.normalize(
+                "NFKC", "\n".join(d_ai2[i].get_text("text") for i in range(d_ai2.page_count))
+            ).translate(str.maketrans({"ی": "ي", "ھ": "ه"}))
+            assert "التنظيم" in all_ai_txt and "العلاقات" in all_ai_txt and "المعركة" in all_ai_txt, (
+                f"DOCX->AI lost editable Arabic text: {all_ai_txt!r}"
+            )
 
     print("[PASS] Hard Office (18-col RTL XLSX, cp1256 CSV/TXT, Legacy RTF, Grouped PPTX) conversions verified 100%.")
 

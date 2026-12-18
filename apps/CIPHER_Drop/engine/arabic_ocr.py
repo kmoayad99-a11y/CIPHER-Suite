@@ -350,6 +350,109 @@ def _swap_inverted_pairs_balanced(text: str, open_ch: str, close_ch: str) -> str
     return "".join(chars)
 
 
+# Word 2024 PDF exporter reverses specific Arabic ligatures in its ToUnicode CMap (zero false positives)
+_WORD_PDF_LIGATURE_FIXES: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"(?<![\u0621-\u064A])([وبفك]?)هللا(?![\u0621-\u064A])"), r"\1الله"),
+    (re.compile(r"األ"), "الأ"),
+    (re.compile(r"اإل"), "الإ"),
+    (re.compile(r"اآل"), "الآ"),
+    (re.compile(r"(?<![\u0621-\u064A])([وبفكل]?)اال(?=[\u0621-\u064A])"), r"\1الا"),
+    # Alef Maksura (ى) is strictly word-final in Arabic, so ىل at word end is always reversed لى
+    (re.compile(r"(?<=[\u0621-\u064A\u064B-\u065F])ىل(?![\u0621-\u064A])"), "لى"),
+    # Standalone 'ال' (never a standalone word in Arabic) is Word's reversed 'لا', and 'ف ي' is split 'في'
+    (re.compile(r"(?<![\u0621-\u064A])ال(?=\s+[\u0621-\u064A])"), "لا"),
+    (re.compile(r"(?<![\u0621-\u064A])ف\s+ي(?![\u0621-\u064A])"), "في"),
+]
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+_WORD_LEAD_RTL_PUNCT_RE = re.compile(r"^((?:\d+\.\s*)?)([.:،؛!؟])(?!\.)\s*(?=[\u0600-\u06FF])")
+
+
+def _fix_word_pdf_arabic_artifacts(text: str) -> str:
+    if not text or not has_arabic(text):
+        return text
+    for pat, repl in _WORD_PDF_LIGATURE_FIXES:
+        text = pat.sub(repl, text)
+    # Fix Word PDF visual-left leading punctuation after list numbers ('1. .النص' -> '1. النص.') or line start (':العنوان' -> 'العنوان:')
+    s = text.strip()
+    m = _WORD_LEAD_RTL_PUNCT_RE.match(s)
+    if m:
+        prefix, punct = m.group(1), m.group(2)
+        rest = s[m.end() :].rstrip()
+        if rest and rest[-1] not in ".:،؛!؟":
+            s = f"{prefix}{rest}{punct}"
+        elif rest:
+            s = f"{prefix}{rest}"
+    # Also clean stray '1..النص' (merged '1.' + '.النص')
+    s = re.sub(r"^(\d+\.)\s*\.(?!\.)\s*(?=[\u0600-\u06FF])", r"\1 ", s)
+    # Clean stray mid-line Word-split period directly before Arabic letter ('التنظيم.والانضباط' -> 'التنظيم والانضباط')
+    s = re.sub(r"(?<=[\u0621-\u064A\u064B-\u065F])\.(?=[\u0621-\u064A])", " ", s)
+    return s
+
+
+def build_docx_arabic_fix_map(docx_path: str) -> dict[str, str]:
+    """Build {word_pdf_corrupted_token: exact_ground_truth_docx_word} for Word's Lam-Alef PDF CMap flips."""
+    fix_map: dict[str, str] = {}
+    if not docx_path or not os.path.isfile(docx_path):
+        return fix_map
+    try:
+        from docx import Document as DocxDocument
+
+        doc = DocxDocument(docx_path)
+        all_texts: list[str] = []
+        for p in doc.paragraphs:
+            if p.text:
+                all_texts.append(p.text)
+        for tbl in doc.tables:
+            for row in tbl.rows:
+                for cell in row.cells:
+                    if cell.text:
+                        all_texts.append(cell.text)
+
+        real_words: set[str] = set()
+        candidates: list[tuple[str, str]] = []
+        pairs = (("لا", "ال"), ("لأ", "أل"), ("لإ", "إل"), ("لآ", "آل"), ("لى", "ىل"))
+        for chunk in all_texts:
+            if not has_arabic(chunk):
+                continue
+            for w in re.findall(r"[\u0621-\u064A\u064B-\u065F\u0670]{3,}", chunk):
+                plain = _ARABIC_DIACRITICS_RE.sub("", w)
+                if len(plain) < 3:
+                    continue
+                real_words.add(plain)
+                # Generate BOTH individual-ligature flips AND combined flip (handles words like الأخلاقي -> الأخالقي!)
+                variants: set[str] = set()
+                full_sw = plain
+                for a, b in pairs:
+                    if a in plain:
+                        variants.add(plain.replace(a, b))
+                        full_sw = full_sw.replace(a, b)
+                if full_sw != plain:
+                    variants.add(full_sw)
+                for bad in variants:
+                    if bad != plain:
+                        candidates.append((bad, plain))
+
+        for bad, good in candidates:
+            if bad not in real_words and bad not in fix_map:
+                fix_map[bad] = good
+    except Exception:
+        pass
+    return fix_map
+
+
+def apply_docx_arabic_fix_map(text: str, fix_map: dict[str, str] | None) -> str:
+    if not text or not fix_map or not has_arabic(text):
+        return text
+
+    def _repl(m: re.Match) -> str:
+        raw = m.group(0)
+        plain = _ARABIC_DIACRITICS_RE.sub("", raw)
+        fixed = fix_map.get(plain)
+        return fixed if fixed else raw
+
+    return re.sub(r"[\u0621-\u064A\u064B-\u065F\u0670]{3,}", _repl, text)
+
+
 def clean_digital_arabic_text(text: str) -> str:
     """Clean digital PDF/Office Arabic text without applying destructive OCR typo substitutions."""
     if not text:
@@ -357,6 +460,7 @@ def clean_digital_arabic_text(text: str) -> str:
     text = sanitize_xml_text(text)
     if not has_arabic(text):
         return re.sub(r"\s{2,}", " ", text).strip()
+    text = _fix_word_pdf_arabic_artifacts(text)
     text = _swap_inverted_pairs_balanced(text, "(", ")")
     text = _swap_inverted_pairs_balanced(text, "[", "]")
     text = re.sub(r"\(\s+([^()]+?)\s+\)", r"(\1)", text)

@@ -744,29 +744,84 @@ def _flatten_and_merge_row_lines(blocks: list[dict[str, Any]]) -> list[dict[str,
                     spans_with_box.append(sc)
             if not spans_with_box:
                 continue
-            spans_with_box.sort(key=lambda s: float(s["bbox"][0]))
 
-            span_clusters: list[list[dict[str, Any]]] = [[spans_with_box[0]]]
-            for s in spans_with_box[1:]:
-                prev_s = span_clusters[-1][-1]
-                ps_b = prev_s["bbox"]
-                cs_b = s["bbox"]
-                p_col = int(prev_s.get("color") if prev_s.get("color") is not None else 0)
-                c_col = int(s.get("color") if s.get("color") is not None else 0)
-                p_sz = float(prev_s.get("size") or 12.0)
-                c_sz = float(s.get("size") or 12.0)
-                sr = c_sz / max(1.0, p_sz)
-                gap_x = float(cs_b[0]) - float(ps_b[2])
-                max_sz = max(p_sz, c_sz)
-                if (
-                    sr < 0.72
-                    or sr > 1.38
-                    or gap_x > max(14.0, 1.65 * max_sz)
-                    or (_color_dist(p_col, c_col) > 55.0 and gap_x > max(8.0, 0.75 * max_sz))
-                ):
-                    span_clusters.append([s])
-                else:
-                    span_clusters[-1].append(s)
+            # Detect Word-style nested/overlapping Arabic spans (e.g. zero-width ligature glyphs inside a wider span):
+            # Keep PyMuPDF's exact logical PDF stream order so letters like ن/ز are never split off or dropped!
+            has_nested_ar = (
+                len(spans_with_box) >= 2
+                and has_arabic("".join(str(s.get("text") or "") for s in spans_with_box))
+                and any(
+                    (float(s["bbox"][2]) - float(s["bbox"][0])) < 1.5
+                    or any(
+                        i != j
+                        and float(spans_with_box[j]["bbox"][0]) <= float(s["bbox"][0]) + 1.0
+                        and float(s["bbox"][2]) <= float(spans_with_box[j]["bbox"][2]) + 1.0
+                        for j in range(len(spans_with_box))
+                    )
+                    for i, s in enumerate(spans_with_box)
+                )
+            )
+
+            if has_nested_ar:
+                # Collapse Word's overlapping/zero-width Arabic ligature spans in stream order into ONE clean span
+                # so subsequent baseline merges still run normal BiDi ordering cleanly across adjacent lines!
+                buf_parts: list[str] = []
+                prev_was_zw = False
+                for s in spans_with_box:
+                    sw = float(s["bbox"][2]) - float(s["bbox"][0])
+                    t_raw = str(s.get("text") or "")
+                    if sw <= 0.6:
+                        if t_raw.strip():
+                            if buf_parts and buf_parts[-1].endswith(" "):
+                                buf_parts[-1] = buf_parts[-1][:-1]
+                            buf_parts.append(t_raw.strip())
+                        prev_was_zw = True
+                    else:
+                        if prev_was_zw and not t_raw.strip():
+                            continue
+                        buf_parts.append(t_raw)
+                        prev_was_zw = False
+                collapsed_txt = "".join(buf_parts)
+                # Compute tight bbox from visible non-whitespace spans so phantom 12pt trailing ' ' spans don't distort alignment
+                vis_spans = [s for s in spans_with_box if str(s.get("text") or "").strip()] or spans_with_box
+                lx0_n = min(float(s["bbox"][0]) for s in vis_spans)
+                ly0_n = min(float(s["bbox"][1]) for s in vis_spans)
+                lx1_n = max(float(s["bbox"][2]) for s in vis_spans)
+                ly1_n = max(float(s["bbox"][3]) for s in vis_spans)
+                dom_n = dict(max(vis_spans, key=lambda s: len(str(s.get("text") or "").strip())))
+                dom_n["text"] = collapsed_txt
+                dom_n["bbox"] = [lx0_n, ly0_n, lx1_n, ly1_n]
+                span_clusters = [[dom_n]]
+            else:
+                # Drop phantom Word end-of-paragraph whitespace-only spans so true inter-word gaps & uniform font sizes stay intact
+                spans_with_box = [s for s in spans_with_box if str(s.get("text") or "").strip()]
+                if not spans_with_box:
+                    continue
+                spans_with_box.sort(key=lambda s: float(s["bbox"][0]))
+                span_clusters = [[spans_with_box[0]]]
+                cl_max_x1 = float(spans_with_box[0]["bbox"][2])
+                for s in spans_with_box[1:]:
+                    prev_s = span_clusters[-1][-1]
+                    cs_b = s["bbox"]
+                    p_col = int(prev_s.get("color") if prev_s.get("color") is not None else 0)
+                    c_col = int(s.get("color") if s.get("color") is not None else 0)
+                    p_sz = float(prev_s.get("size") or 12.0)
+                    c_sz = float(s.get("size") or 12.0)
+                    sr = c_sz / max(1.0, p_sz)
+                    # Measure gap from cluster's rightmost edge (not a nested sub-span) so zero-width glyphs stay attached
+                    gap_x = float(cs_b[0]) - cl_max_x1
+                    max_sz = max(p_sz, c_sz)
+                    if (
+                        sr < 0.72
+                        or sr > 1.38
+                        or gap_x > max(14.0, 1.65 * max_sz)
+                        or (_color_dist(p_col, c_col) > 55.0 and gap_x > max(8.0, 0.75 * max_sz))
+                    ):
+                        span_clusters.append([s])
+                        cl_max_x1 = float(cs_b[2])
+                    else:
+                        span_clusters[-1].append(s)
+                        cl_max_x1 = max(cl_max_x1, float(cs_b[2]))
 
             for cl_spans in span_clusters:
                 lx0 = min(float(s["bbox"][0]) for s in cl_spans)
@@ -836,6 +891,44 @@ def _flatten_and_merge_row_lines(blocks: list[dict[str, Any]]) -> list[dict[str,
 
         if not attached:
             merged.append(item)
+
+    # Transitive baseline merge pass: if a middle bridge span joined one half, fuse now-touching halves on the same row
+    changed = True
+    while changed and len(merged) >= 2:
+        changed = False
+        merged.sort(key=lambda r: (round((r["bbox"][1] + r["bbox"][3]) * 0.5 / 6.0), r["bbox"][0]))
+        consolidated: list[dict[str, Any]] = []
+        for item in merged:
+            ix0, iy0, ix1, iy1 = item["bbox"]
+            icy = (iy0 + iy1) * 0.5
+            ih = max(4.0, iy1 - iy0)
+            did_merge = False
+            for prev in reversed(consolidated[-12:]):
+                px0, py0, px1, py1 = prev["bbox"]
+                pcy = (py0 + py1) * 0.5
+                ph = max(4.0, py1 - py0)
+                if abs(float(prev.get("angle") or 0.0) - float(item.get("angle") or 0.0)) > 8.0:
+                    continue
+                if abs(float(item.get("angle") or 0.0)) > 8.0:
+                    continue
+                if abs(icy - pcy) > 0.42 * max(ih, ph):
+                    continue
+                if _color_dist(prev["color"], item["color"]) > 55.0:
+                    continue
+                sr = item["size"] / max(1.0, prev["size"])
+                if sr < 0.72 or sr > 1.38:
+                    continue
+                gap_x = max(ix0 - px1, px0 - ix1)
+                if gap_x <= max(12.0, 1.65 * max(item["size"], prev["size"])):
+                    prev["bbox"] = [min(px0, ix0), min(py0, iy0), max(px1, ix1), max(py1, iy1)]
+                    prev["spans"] = prev["spans"] + item["spans"]
+                    prev["size"] = max(prev["size"], item["size"])
+                    did_merge = True
+                    changed = True
+                    break
+            if not did_merge:
+                consolidated.append(item)
+        merged = consolidated
 
     return merged
 
@@ -910,8 +1003,10 @@ def _normalize_clean_digital_lines(lines: list[dict[str, Any]]) -> list[dict[str
         raw_full = "".join(str(s.get("text") or "") for s in spans_in)
         line_has_ar = has_arabic(raw_full)
 
+        # If spans came from a Word-style nested/overlapping single line, preserve exact PDF logical order!
+        preserve_logical = bool(ln.get("_logical_order"))
         ordered_spans = spans_in
-        if line_has_ar and len(spans_in) >= 2 and all(s.get("bbox") for s in spans_in):
+        if line_has_ar and (not preserve_logical) and len(spans_in) >= 2 and all(s.get("bbox") for s in spans_in):
             span_items = [
                 {
                     "t": sanitize_xml_text(str(s.get("text") or "")),
@@ -924,19 +1019,77 @@ def _normalize_clean_digital_lines(lines: list[dict[str, Any]]) -> list[dict[str
             ordered_items = order_bidi_words(span_items)
             ordered_spans = [it["_span"] for it in ordered_items]
 
+        # If all spans share uniform styling on an Arabic line, merge & clean as ONE logical string so Word-split
+        # punctuation/ligatures ('1.' + ' .النص', 'صفات قائد' + 'الفصيل:') repair seamlessly!
+        if line_has_ar and len(ordered_spans) >= 2:
+            same_style = all(
+                int(s.get("color") or 0) == int(ordered_spans[0].get("color") or 0)
+                and abs(float(s.get("size") or 0) - float(ordered_spans[0].get("size") or 0)) <= 2.5
+                and (int(s.get("flags") or 0) & 18) == (int(ordered_spans[0].get("flags") or 0) & 18)
+                for s in ordered_spans[1:]
+            )
+            if same_style:
+                pieces: list[str] = []
+                trailing_punct: list[str] = []
+                for si, s in enumerate(ordered_spans):
+                    raw_t = sanitize_xml_text(str(s.get("text") or ""))
+                    if not raw_t:
+                        continue
+                    # Word emits sentence-final RTL punctuation at index 0 of the visually leftmost (last) span
+                    if si == len(ordered_spans) - 1 and has_arabic(raw_t):
+                        m_lead = re.match(r"^\s*([:.!؟])(?!\.)\s*(?=[\u0600-\u06FF])", raw_t)
+                        if m_lead:
+                            trailing_punct.append(m_lead.group(1))
+                            raw_t = raw_t[m_lead.end():]
+                    if si > 0 and pieces:
+                        prev_s = ordered_spans[si - 1]
+                        prev_p = pieces[-1]
+                        need_sp = False
+                        if not preserve_logical and s.get("bbox") and prev_s.get("bbox"):
+                            pb, cb = prev_s["bbox"], s["bbox"]
+                            gap_x = max(float(cb[0]) - float(pb[2]), float(pb[0]) - float(cb[2]))
+                            fs_ref = max(6.0, float(s.get("size") or ln.get("size") or 11.0))
+                            if gap_x > 0.14 * fs_ref:
+                                need_sp = True
+                            elif gap_x >= -0.2 and prev_p and raw_t:
+                                # Separate non-overlapping Word spans like 'صفات قائد' + 'الفصيل:'
+                                prev_end = prev_p.rstrip()[-1:] if prev_p.rstrip() else ""
+                                cur_start = raw_t.lstrip()[:1] if raw_t.lstrip() else ""
+                                if prev_end and cur_start and (
+                                    (prev_end == "." and cur_start.isalpha())
+                                    or (has_arabic(prev_end) and raw_t.lstrip().startswith("ال"))
+                                ):
+                                    need_sp = True
+                        if need_sp and not prev_p[-1].isspace() and not raw_t[0].isspace():
+                            pieces.append(" ")
+                    pieces.append(raw_t)
+                if trailing_punct:
+                    pieces.append("".join(trailing_punct))
+                merged_txt = clean_digital_arabic_text("".join(pieces))
+                dom_s = dict(max(ordered_spans, key=lambda s: len(str(s.get("text") or ""))))
+                dom_s["text"] = merged_txt
+                ln_c = dict(ln)
+                ln_c["spans"] = [dom_s]
+                out.append(ln_c)
+                continue
+
         new_spans: list[dict[str, Any]] = []
         for si, s in enumerate(ordered_spans):
             raw_t = str(s.get("text") or "")
             t = clean_digital_arabic_text(raw_t) if has_arabic(raw_t) else sanitize_xml_text(raw_t)
             sc = dict(s)
-            # Insert a single space when PDF positioned adjacent spans with a real inter-word gap
-            if si > 0 and new_spans and s.get("bbox") and ordered_spans[si - 1].get("bbox"):
-                pb = ordered_spans[si - 1]["bbox"]
-                cb = s["bbox"]
-                gap_x = max(float(cb[0]) - float(pb[2]), float(pb[0]) - float(cb[2]))
-                fs_ref = max(6.0, float(s.get("size") or ln.get("size") or 11.0))
+            if si > 0 and new_spans:
+                prev_raw = str(ordered_spans[si - 1].get("text") or "")
+                had_ws = (prev_raw and prev_raw[-1].isspace()) or (raw_t and raw_t[0].isspace())
+                gap_need = False
+                if s.get("bbox") and ordered_spans[si - 1].get("bbox"):
+                    pb = ordered_spans[si - 1]["bbox"]
+                    cb = s["bbox"]
+                    gap_x = max(float(cb[0]) - float(pb[2]), float(pb[0]) - float(cb[2]))
+                    fs_ref = max(6.0, float(s.get("size") or ln.get("size") or 11.0))
+                    gap_need = gap_x > 0.14 * fs_ref
                 prev_t = new_spans[-1]["text"]
-                if gap_x > 0.18 * fs_ref and prev_t and not prev_t[-1].isspace() and t and not t[0].isspace():
+                if (had_ws or gap_need) and prev_t and not prev_t[-1].isspace() and t and not t[0].isspace():
                     new_spans[-1]["text"] = prev_t + " "
             sc["text"] = t
             new_spans.append(sc)
@@ -1301,10 +1454,12 @@ def _group_lines_into_textboxes(lines: list[dict[str, Any]]) -> list[list[dict[s
             if abs(float(ln.get("angle") or 0.0)) > 8.0:
                 continue
 
-            # Never merge two standalone short numeric badges (e.g. '01' and '02' stacked in separate colored boxes!)
+            # Never merge two standalone short numeric badges or TOC dotted leaders into adjacent paragraphs
             cur_txt = "".join(str(s.get("text") or "") for s in ln["spans"]).strip()
             prev_txt = "".join(str(s.get("text") or "") for s in prev["spans"]).strip()
             if re.fullmatch(r"[\d\u0660-\u0669]{1,3}", cur_txt) and re.fullmatch(r"[\d\u0660-\u0669]{1,3}", prev_txt):
+                continue
+            if re.search(r"\.{6,}", cur_txt) or re.search(r"\.{6,}", prev_txt):
                 continue
 
             # Must be vertically below prev (not on the same horizontal row as a separate card!)
@@ -1331,8 +1486,8 @@ def _group_lines_into_textboxes(lines: list[dict[str, Any]]) -> list[list[dict[s
             if not same_col:
                 continue
 
-            # Prevent merging two completely different card widths (e.g. narrow 40pt card caption vs wide 350pt paragraph)
-            if max(lw, pw) > 2.8 * min(lw, pw) and abs(lx1 - px1) > 18.0 and abs(lcx - pcx) > 18.0:
+            # Prevent merging two completely different widths (e.g. narrow centered TOC word vs wide paragraph)
+            if max(lw, pw) > 2.8 * min(lw, pw) and abs(lx1 - px1) > 18.0 and abs(lx0 - px0) > 18.0:
                 continue
 
             if vgap < best_gap:

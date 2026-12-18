@@ -1,55 +1,55 @@
 {
   "repo": "kmoayad99-a11y/CIPHER-Suite",
-  "release": "v1.0.5",
-  "updated_at": "2026-12-18T16:49:19Z",
+  "release": "v1.0.6",
+  "updated_at": "2026-12-18T18:42:40Z",
   "items": {
     "cipher-pdf-studio": {
       "name": "CIPHER PDF Studio",
-      "version": "1.0.5",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.5/update-cipher-pdf-studio.zip",
-      "sha256": "3f0fe09e141eb1aa31813373e4ff4eab9c6915143a722a32037c7509119cdaf4",
+      "version": "1.0.6",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.6/update-cipher-pdf-studio.zip",
+      "sha256": "b15fe8cb69dfc829305683c01c5921151ea5dd7d3fa57beff7e4ca5e71b24907",
       "size_bytes": 414358
     },
     "cipher-print": {
       "name": "CIPHER Print",
-      "version": "1.0.5",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.5/update-cipher-print.zip",
-      "sha256": "676ea78d6360d5f0510ccca0e8588db895ca16fc78c0a74bc34bae8d2d80e782",
+      "version": "1.0.6",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.6/update-cipher-print.zip",
+      "sha256": "abf9dd41f6d73729a4abbcc3904da62afb4d1e0eec0406af2594ebd831c66406",
       "size_bytes": 543605
     },
     "cipher-drop": {
       "name": "CIPHER Drop",
-      "version": "1.0.5",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.5/update-cipher-drop.zip",
-      "sha256": "bdd694396e82c4e5a4dc72e60aa972307d6c8bab978202d53083b583742dd8c4",
-      "size_bytes": 4513067
+      "version": "1.0.6",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.6/update-cipher-drop.zip",
+      "sha256": "3017b84ec0c430dc92020a45f312ad95e94207d7b783bcbb229a4d6ec510c499",
+      "size_bytes": 4518530
     },
     "plugin-print-tools": {
       "name": "CIPHER Print Tools",
-      "version": "1.0.5",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.5/update-plugin-print-tools.zip",
-      "sha256": "00384d9c9cd2ad3551382aec00a8d49ac93337d8143a9da95053cdc73c673412",
+      "version": "1.0.6",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.6/update-plugin-print-tools.zip",
+      "sha256": "38ebe07800f4b40f07317827b61eab783ab2fa4f7e3f7e18dc3aa78606e59bd2",
       "size_bytes": 102049
     },
     "plugin-qr-barcode": {
       "name": "CIPHER QR & Barcode",
-      "version": "1.0.5",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.5/update-plugin-qr-barcode.zip",
-      "sha256": "8948d59cda770dcda2f10d8d8da5e268797fc3d8beab8ccb0566d5d5a1564945",
+      "version": "1.0.6",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.6/update-plugin-qr-barcode.zip",
+      "sha256": "55b2171eb115775973d90ecfecc77c06e1d327a03e201bd1dfd3b313f0266d66",
       "size_bytes": 62267
     },
     "plugin-bulk-names": {
       "name": "CIPHER Bulk Names",
-      "version": "1.0.5",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.5/update-plugin-bulk-names.zip",
-      "sha256": "af605ba5bd108dd8af77250854a9472a2458bcf94e7e4264506fcdf250ed8194",
+      "version": "1.0.6",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.6/update-plugin-bulk-names.zip",
+      "sha256": "67422b5adf876d8685beb2ed26e970ed477dd50ce7331c93d5d6f488b83fba4f",
       "size_bytes": 43528
     },
     "plugin-photo-fix": {
       "name": "CIPHER Photo Fix",
-      "version": "1.0.5",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.5/update-plugin-photo-fix.zip",
-      "sha256": "a900d7a14ee2adc0b71b9c3423209b38d38ce4ae0c20e1a5d8473f95185c4f6a",
+      "version": "1.0.6",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.6/update-plugin-photo-fix.zip",
+      "sha256": "0750c3d5055179b41976556f9e2654cb30b200330c7a376bf281dd7b31f2d0ec",
       "size_bytes": 58939
     }
   }

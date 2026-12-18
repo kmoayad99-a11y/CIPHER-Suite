@@ -29,6 +29,7 @@ import pymupdf
 from PIL import Image
 
 from .arabic_ocr import (
+    apply_docx_arabic_fix_map,
     has_arabic,
     is_garbled_text,
     ocr_image_bilingual_lines,
@@ -321,7 +322,7 @@ def _build_textbox_specs(remaining_lines: list[dict[str, Any]], pr: pymupdf.Rect
             ]
             avg_step = (sum(steps) / len(steps)) if steps else (first_sz * 1.32)
             ry0 = max(pr.y0, by0 - min(4.0, first_sz * 0.12))
-            rh = max(18.0, raw_h * 1.18 + 8.0)
+            rh = max(18.0, raw_h * 1.24 + 10.0)
             leading = round(max(sz_pt * 1.15, avg_step * 0.98), 1)
 
         raw_tf = str(g[0].get("font") or "")
@@ -332,6 +333,11 @@ def _build_textbox_specs(remaining_lines: list[dict[str, Any]], pr: pymupdf.Rect
                 "y": round(float(ry0 - pr.y0), 2),
                 "w": round(max(20.0, float(rw)), 2),
                 "h": round(max(14.0, float(rh)), 2),
+                "raw_x0": round(float(bx0 - pr.x0), 2),
+                "raw_x1": round(float(bx1 - pr.x0), 2),
+                "raw_y0": round(float(by0 - pr.y0), 2),
+                "raw_y1": round(float(by1 - pr.y0), 2),
+                "single": len(g) == 1,
                 "text": full_t,
                 "sz": round(sz_pt, 1),
                 "leading": leading,
@@ -460,7 +466,40 @@ def _match_image_seqno(
     return fallback
 
 
-def _extract_structured_scene(pdf_path: str, tmp_dir: str) -> dict[str, Any]:
+def _crop_bleed_image_bytes(bio_bytes: bytes, raw_ir: pymupdf.Rect, clipped_ir: pymupdf.Rect) -> bytes:
+    """When a PDF image bleeds past the page edge, crop the hidden overhang pixels so placement isn't squished."""
+    if raw_ir.width <= 1.0 or raw_ir.height <= 1.0:
+        return bio_bytes
+    l_f = max(0.0, (clipped_ir.x0 - raw_ir.x0) / raw_ir.width)
+    r_f = max(0.0, (raw_ir.x1 - clipped_ir.x1) / raw_ir.width)
+    t_f = max(0.0, (clipped_ir.y0 - raw_ir.y0) / raw_ir.height)
+    b_f = max(0.0, (raw_ir.y1 - clipped_ir.y1) / raw_ir.height)
+    if max(l_f, r_f, t_f, b_f) < 0.01:
+        return bio_bytes
+    try:
+        with Image.open(io.BytesIO(bio_bytes)) as im:
+            W, H = im.size
+            cx0 = max(0, min(W - 2, int(round(l_f * W))))
+            cy0 = max(0, min(H - 2, int(round(t_f * H))))
+            cx1 = max(cx0 + 2, min(W, int(round((1.0 - r_f) * W))))
+            cy1 = max(cy0 + 2, min(H, int(round((1.0 - b_f) * H))))
+            cropped = im.crop((cx0, cy0, cx1, cy1))
+            out = io.BytesIO()
+            fmt = "JPEG" if (bio_bytes[:2] == b"\xff\xd8" and cropped.mode == "RGB") else "PNG"
+            if fmt == "JPEG":
+                cropped.save(out, format="JPEG", quality=88, subsampling=0, optimize=True)
+            else:
+                cropped.save(out, format="PNG", optimize=True)
+            return out.getvalue()
+    except Exception:
+        return bio_bytes
+
+
+def _extract_structured_scene(
+    pdf_path: str,
+    tmp_dir: str,
+    docx_fix_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Decompose ANY PDF into clean, unclipped, 100% human-editable layers:
     - Vector shapes (clipped strictly via PDF clip stack, zero outer bleed artifacts)
     - Genuine logos/icons/photos (raster table images & light-paper scans stripped; rich scanned posters inpainted!)
@@ -502,6 +541,12 @@ def _extract_structured_scene(pdf_path: str, tmp_dir: str) -> dict[str, Any]:
             raw_lines = _flatten_and_merge_row_lines(tdict.get("blocks") or [])
             is_scanned_page = (len(raw_lines) == 0) and bool(page.get_image_info(xrefs=False))
             visual_lines = _rescue_garbled_lines_on_page(page, raw_lines, tmp_dir, doc=doc)
+            if docx_fix_map:
+                for ln in visual_lines:
+                    for sp in ln.get("spans") or []:
+                        st = str(sp.get("text") or "")
+                        if st:
+                            sp["text"] = apply_docx_arabic_fix_map(st, docx_fix_map)
 
             raw_drawings = page.get_drawings(extended=True) or []
             vec_tables = _detect_real_tables(page, raw_drawings)
@@ -737,10 +782,10 @@ def _extract_structured_scene(pdf_path: str, tmp_dir: str) -> dict[str, Any]:
                 bbox = info.get("bbox")
                 if not bbox:
                     continue
-                ir = pymupdf.Rect(bbox) & pr
+                raw_ir = pymupdf.Rect(bbox)
+                ir = raw_ir & pr
                 if ir.is_empty or ir.width < 2.0 or ir.height < 2.0:
                     continue
-                # Only fully suppress an image when a reconstructed raster table covers >=65% of it
                 if any(
                     not (ir & sr).is_empty and (ir & sr).get_area() >= 0.65 * ir.get_area()
                     for sr in suppressed_img_rects
@@ -754,10 +799,18 @@ def _extract_structured_scene(pdf_path: str, tmp_dir: str) -> dict[str, Any]:
                 if key in seen_img:
                     continue
                 seen_img.add(key)
-                bio = _extract_image_stream(doc, xref, display_w_pt=float(ir.width), display_h_pt=float(ir.height), cache=img_cache)
+                bio = _extract_image_stream(
+                    doc,
+                    xref,
+                    display_w_pt=float(raw_ir.width),
+                    display_h_pt=float(raw_ir.height),
+                    cache=img_cache,
+                    transform=info.get("transform"),
+                )
                 if bio is None:
                     continue
-                _process_raster_image(bio.getvalue(), ir, seq_idx)
+                img_bytes = _crop_bleed_image_bytes(bio.getvalue(), raw_ir, ir)
+                _process_raster_image(img_bytes, ir, seq_idx)
 
             if inline_rects:
                 merged_inline: list[tuple[pymupdf.Rect, int]] = []
@@ -899,14 +952,42 @@ function _applyStyle(item, fillArr, strokeArr, sw, fillOp, strokeOp, cap, join, 
     if (effOp < 99.5) { try { item.opacity = Math.max(0, Math.min(100, effOp)); } catch (e) {} }
 }
 
-function _addAreaText(layer, ax, ay, pw, ph, x, y, w, h, txt, sz, leading, isBold, colArr, align, isRtl, fontPs, fontFamily) {
-    var top = ay + (ph - y);
-    var left = ax + x;
-    var rect = layer.pathItems.rectangle(top, left, Math.max(12, w), Math.max(10, h));
-    rect.filled = false;
-    rect.stroked = false;
-    var tf = layer.textFrames.areaText(rect);
-    tf.contents = String(txt || '').replace(/\r\n/g, '\r').replace(/\n/g, '\r');
+var _RTL_PSTYLES = {};
+
+function _initRtlParagraphStyles(doc) {
+    _RTL_PSTYLES = {};
+    if (typeof ParagraphDirectionType === 'undefined' || ParagraphDirectionType.RIGHT_TO_LEFT_DIRECTION === undefined) {
+        return;
+    }
+    var specs = [
+        ['right', 'CIPHER_RTL_Right', Justification.RIGHT],
+        ['center', 'CIPHER_RTL_Center', Justification.CENTER],
+        ['left', 'CIPHER_RTL_Left', Justification.LEFT]
+    ];
+    for (var i = 0; i < specs.length; i++) {
+        try {
+            var ps = doc.paragraphStyles.add(specs[i][1]);
+            // Illustrator ignores direct paragraphDirection writes on TextRange; applying a ParagraphStyle works reliably
+            ps.paragraphAttributes.paragraphDirection = ParagraphDirectionType.RIGHT_TO_LEFT_DIRECTION;
+            ps.paragraphAttributes.justification = specs[i][2];
+            try { ps.paragraphAttributes.everyLineComposer = true; } catch (e) {}
+            _RTL_PSTYLES[specs[i][0]] = ps;
+        } catch (e) {}
+    }
+}
+
+function _applyTextStyle(tf, sz, leading, isBold, colArr, align, isRtl, fontPs, fontFamily, txt) {
+    var just = Justification.LEFT;
+    if (align === 'center') just = Justification.CENTER;
+    else if (align === 'right') just = Justification.RIGHT;
+    // Apply RTL ParagraphStyle FIRST (before characterAttributes) so clearOverrides never wipes font/size/color
+    if (isRtl) {
+        var psKey = (align === 'center') ? 'center' : ((align === 'left') ? 'left' : 'right');
+        var rtlPs = _RTL_PSTYLES[psKey];
+        if (rtlPs) {
+            try { rtlPs.applyTo(tf.textRange, true); } catch (e) {}
+        }
+    }
     try {
         var rng = tf.textRange;
         var ca = rng.characterAttributes;
@@ -916,21 +997,57 @@ function _addAreaText(layer, ax, ay, pw, ph, x, y, w, h, txt, sz, leading, isBol
         if (leading && leading > 4) {
             try { ca.autoLeading = false; ca.leading = leading; } catch (e) {}
         }
-    } catch (e) {}
-    var just = Justification.LEFT;
-    if (align === 'center') just = Justification.CENTER;
-    else if (align === 'right') just = Justification.RIGHT;
-    try {
-        for (var pi = 0; pi < tf.paragraphs.length; pi++) {
-            var pa = tf.paragraphs[pi].paragraphAttributes;
-            pa.justification = just;
-            if (isRtl) {
-                try { pa.direction = Direction.RIGHT_TO_LEFT; } catch (e) {}
-                try { pa.composerEngine = ComposerEngine.optycaComposer; } catch (e) {}
-                try { pa.everyLineComposer = true; } catch (e) {}
-            }
+        if (isRtl) {
+            try {
+                if (typeof LanguageType !== 'undefined' && LanguageType.ARABIC !== undefined) {
+                    ca.language = LanguageType.ARABIC;
+                }
+            } catch (e) {}
+            try {
+                if (typeof DigitSetType !== 'undefined') {
+                    var sTxt = String(txt || '');
+                    var hasAsc = /[0-9]/.test(sTxt);
+                    var hasHin = /[\u0660-\u0669]/.test(sTxt);
+                    if (hasAsc && !hasHin && DigitSetType.ARABIC_DIGITS !== undefined) {
+                        ca.digitSet = DigitSetType.ARABIC_DIGITS;
+                    } else if (hasHin && !hasAsc && DigitSetType.HINDI_DIGITS !== undefined) {
+                        ca.digitSet = DigitSetType.HINDI_DIGITS;
+                    }
+                }
+            } catch (e) {}
         }
     } catch (e) {}
+    try {
+        tf.textRange.paragraphAttributes.justification = just;
+    } catch (e) {}
+}
+
+function _addAreaText(layer, ax, ay, pw, ph, x, y, w, h, txt, sz, leading, isBold, colArr, align, isRtl, fontPs, fontFamily) {
+    var top = ay + (ph - y);
+    var left = ax + x;
+    var rect = layer.pathItems.rectangle(top, left, Math.max(12, w), Math.max(10, h));
+    rect.filled = false;
+    rect.stroked = false;
+    var tf = layer.textFrames.areaText(rect);
+    tf.contents = String(txt || '').replace(/\r\n/g, '\r').replace(/\n/g, '\r');
+    _applyTextStyle(tf, sz, leading, isBold, colArr, align, isRtl, fontPs, fontFamily, txt);
+    return tf;
+}
+
+function _addPointText(layer, ax, ay, pw, ph, t) {
+    var rx0 = (t.raw_x0 !== undefined) ? t.raw_x0 : t.x;
+    var rx1 = (t.raw_x1 !== undefined) ? t.raw_x1 : (t.x + t.w);
+    var ry0 = (t.raw_y0 !== undefined) ? t.raw_y0 : t.y;
+    var ry1 = (t.raw_y1 !== undefined) ? t.raw_y1 : (t.y + t.h);
+    var anchorX = ax + rx0;
+    if (t.align === 'right') anchorX = ax + rx1;
+    else if (t.align === 'center') anchorX = ax + (rx0 + rx1) * 0.5;
+    // Cap effective line box height so deep Arabic descenders never push baseline into the next line
+    var boxH = Math.min(ry1 - ry0, Math.max(8, (t.sz || 12) * 1.22));
+    var baseY = ay + (ph - (ry0 + boxH * 0.80));
+    var tf = layer.textFrames.pointText([anchorX, baseY]);
+    tf.contents = String(t.text || '').replace(/\r\n/g, ' ').replace(/\n/g, ' ');
+    _applyTextStyle(tf, t.sz, t.leading, t.bold, t.color, t.align, t.rtl, t.font_ps, t.font_family, t.text);
     return tf;
 }
 
@@ -1086,23 +1203,47 @@ function _buildFromScene(scene, outPath) {
         preset.height = pages[0].h;
         preset.numArtboards = 1;
         doc = app.documents.addDocument(DocumentColorSpace.RGB, preset);
+        _initRtlParagraphStyles(doc);
 
-        // 2D Artboard Grid (max 5 columns) to stay well inside Illustrator's 16,383pt canvas limit
-        var COLS = 5;
-        var GAP = 48;
-        var curYTop = 0;
-        for (var rStart = 0; rStart < pages.length; rStart += COLS) {
-            var rEnd = Math.min(pages.length, rStart + COLS);
-            var rowMaxH = 0;
+        // Adaptive centered 2D Artboard Grid fits 500+ A4 artboards inside Illustrator's [-8191, +8191] canvas
+        var nPages = pages.length;
+        var GAP = nPages > 160 ? 14 : (nPages > 40 ? 24 : 48);
+        var avgW = 0, avgH = 0;
+        for (var gi = 0; gi < nPages; gi++) {
+            avgW += Math.max(10, pages[gi].w);
+            avgH += Math.max(10, pages[gi].h);
+        }
+        avgW /= nPages;
+        avgH /= nPages;
+        var COLS = Math.max(1, Math.min(nPages, Math.ceil(Math.sqrt(nPages * (avgH / avgW)))));
+
+        var rowHeights = [];
+        var totalH = 0;
+        var maxRowW = 0;
+        for (var rStart = 0; rStart < nPages; rStart += COLS) {
+            var rEnd = Math.min(nPages, rStart + COLS);
+            var rw = 0, rh = 0;
             for (var j = rStart; j < rEnd; j++) {
-                if (pages[j].h > rowMaxH) rowMaxH = pages[j].h;
+                rw += pages[j].w + (j > rStart ? GAP : 0);
+                if (pages[j].h > rh) rh = pages[j].h;
             }
-            var curX = 0;
-            for (var j = rStart; j < rEnd; j++) {
-                var pgAb = pages[j];
+            rowHeights.push(rh);
+            if (rw > maxRowW) maxRowW = rw;
+            totalH += rh + (rowHeights.length > 1 ? GAP : 0);
+        }
+
+        var startX = -maxRowW * 0.5;
+        var curYTop = totalH * 0.5;
+        var rowIdx = 0;
+        for (var rStart2 = 0; rStart2 < nPages; rStart2 += COLS) {
+            var rEnd2 = Math.min(nPages, rStart2 + COLS);
+            var rowMaxH = rowHeights[rowIdx++];
+            var curX = startX;
+            for (var j2 = rStart2; j2 < rEnd2; j2++) {
+                var pgAb = pages[j2];
                 var abRect = [curX, curYTop, curX + pgAb.w, curYTop - pgAb.h];
-                if (j < doc.artboards.length) {
-                    doc.artboards[j].artboardRect = abRect;
+                if (j2 < doc.artboards.length) {
+                    doc.artboards[j2].artboardRect = abRect;
                 } else {
                     doc.artboards.add(abRect);
                 }
@@ -1172,16 +1313,20 @@ function _buildFromScene(scene, outPath) {
                 }
             }
 
-            // 3. Native Editable TextBoxes
+            // 3. Native Editable TextBoxes (pointText for single-line headings/labels -> zero unintended wrap!)
             var txts = pg.texts || [];
             for (var xi = 0; xi < txts.length; xi++) {
                 var t = txts[xi];
                 try {
-                    _addAreaText(
-                        lyrTxt, ax, ay, pw, ph,
-                        t.x, t.y, t.w, t.h,
-                        t.text, t.sz, t.leading, t.bold, t.color, t.align, t.rtl, t.font_ps, t.font_family
-                    );
+                    if (t.single) {
+                        _addPointText(lyrTxt, ax, ay, pw, ph, t);
+                    } else {
+                        _addAreaText(
+                            lyrTxt, ax, ay, pw, ph,
+                            t.x, t.y, t.w, t.h,
+                            t.text, t.sz, t.leading, t.bold, t.color, t.align, t.rtl, t.font_ps, t.font_family
+                        );
+                    }
                 } catch (e) {}
             }
         }
@@ -1288,8 +1433,14 @@ function _openAndSaveAsAi(srcPath, outPath, releaseOuterClips) {
 """
 
 
-def _execute_illustrator_jsx_file(runner_jsx: str, out_ai: str, stage_dir: str, timeout_s: float) -> bool:
-    """Attach ONLY to an already-running Illustrator session inside a bounded thread and clean stage_dir safely."""
+def _execute_illustrator_jsx_file(
+    runner_jsx: str,
+    out_ai: str,
+    stage_dir: str,
+    timeout_s: float,
+    allow_launch: bool = False,
+) -> bool:
+    """Drive Adobe Illustrator via COM inside a bounded thread and clean stage_dir safely."""
     try:
         import threading
         import pythoncom
@@ -1305,7 +1456,15 @@ def _execute_illustrator_jsx_file(runner_jsx: str, out_ai: str, stage_dir: str, 
         ai = None
         prev_uil = None
         try:
-            ai = win32com.client.GetActiveObject("Illustrator.Application")
+            launched = False
+            try:
+                ai = win32com.client.GetActiveObject("Illustrator.Application")
+            except Exception:
+                if not allow_launch:
+                    ok_box[0] = False
+                    return
+                ai = win32com.client.Dispatch("Illustrator.Application")
+                launched = True
             try:
                 prev_uil = ai.UserInteractionLevel
                 ai.UserInteractionLevel = -1
@@ -1317,7 +1476,17 @@ def _execute_illustrator_jsx_file(runner_jsx: str, out_ai: str, stage_dir: str, 
                     os.remove(out_ai)
                 except OSError:
                     pass
-            res = ai.DoJavaScriptFile(os.path.abspath(runner_jsx))
+            res = None
+            attempts = 4 if launched else 1
+            for attempt in range(attempts):
+                try:
+                    res = ai.DoJavaScriptFile(os.path.abspath(runner_jsx))
+                    break
+                except Exception:
+                    if attempt + 1 >= attempts:
+                        raise
+                    import time as _t
+                    _t.sleep(2.0)
             ok_box[0] = str(res).strip() == "OK" and os.path.isfile(out_ai) and os.path.getsize(out_ai) > 500
         except Exception:
             ok_box[0] = False
@@ -1328,7 +1497,6 @@ def _execute_illustrator_jsx_file(runner_jsx: str, out_ai: str, stage_dir: str, 
                 except Exception:
                     pass
             pythoncom.CoUninitialize()
-            # Clean staged assets only once Illustrator finishes reading them
             shutil.rmtree(stage_dir, ignore_errors=True)
 
     t = threading.Thread(target=_worker, daemon=True, name="CipherDropAiJsx")
@@ -1362,8 +1530,16 @@ def _stage_scene_for_jsx(scene: dict[str, Any], stage_dir: str) -> dict[str, Any
     return {"pages": pages_copy}
 
 
-def _build_native_ai_via_illustrator_jsx(scene: dict[str, Any], out_ai: str, tmp_dir: str, timeout_s: float = 18.0) -> bool:
-    """Drive an ALREADY-RUNNING Adobe Illustrator session via COM + ExtendScript JSX to create a 100% NATIVE .ai file."""
+def _build_native_ai_via_illustrator_jsx(
+    scene: dict[str, Any],
+    out_ai: str,
+    tmp_dir: str,
+    timeout_s: float | None = None,
+    allow_launch: bool = True,
+) -> bool:
+    """Drive Adobe Illustrator via COM + ExtendScript JSX to create a 100% NATIVE editable .ai file."""
+    n_pages = len(scene.get("pages") or [])
+    eff_timeout = float(timeout_s) if timeout_s is not None else max(45.0, min(600.0, 25.0 + n_pages * 2.5))
     stage_dir = tempfile.mkdtemp(prefix="cdrop_jsx_")
     data_js = os.path.join(stage_dir, "scene_data.js")
     runner_jsx = os.path.join(stage_dir, "build_ai.jsx")
@@ -1385,7 +1561,7 @@ def _build_native_ai_via_illustrator_jsx(scene: dict[str, Any], out_ai: str, tmp
         shutil.rmtree(stage_dir, ignore_errors=True)
         return False
 
-    return _execute_illustrator_jsx_file(runner_jsx, out_ai, stage_dir, timeout_s=timeout_s)
+    return _execute_illustrator_jsx_file(runner_jsx, out_ai, stage_dir, timeout_s=eff_timeout, allow_launch=allow_launch)
 
 
 def _open_and_save_ai_via_illustrator_jsx(
@@ -1592,7 +1768,12 @@ def _build_clean_unclipped_vector_pdf_from_scene(scene: dict[str, Any], out_pdf:
 
 
 def is_clean_vector_pdf(pdf_path: str) -> bool:
-    """Return True iff PDF is digital/vector (not scanned), has zero broken CMap, and contains zero raster tables."""
+    """Return True ONLY for single-page non-Office, non-Arabic vector artwork safe for direct Illustrator open.
+
+    Multi-page PDFs, Microsoft Office PDFs (subsetted Arabic CID fonts), and Arabic PDFs MUST go through
+    Path B so Illustrator builds real native multi-artboard documents with live editable Arabic TextFrames
+    (avoiding Illustrator's 'Import PDF pages as links' uneditable-image trap and CID font outlining).
+    """
     doc = pymupdf.open(pdf_path)
     try:
         if doc.is_encrypted:
@@ -1603,41 +1784,43 @@ def is_clean_vector_pdf(pdf_path: str) -> bool:
         if doc.page_count <= 0:
             return False
 
-        candidate_table_pages: list[int] = []
-        for pi in range(doc.page_count):
-            page = doc[pi]
-            pr = page.rect
-            txt = page.get_text("text") or ""
-            if is_garbled_text(txt):
+        # Multi-page PDFs without native Illustrator data trigger 'Import as links' (uneditable images!) in Illustrator
+        if doc.page_count > 1:
+            return False
+
+        meta = doc.metadata or {}
+        creator_prod = f"{meta.get('creator') or ''} {meta.get('producer') or ''}".lower()
+        if any(tok in creator_prod for tok in ("word", "powerpoint", "excel", "office", "writer", "impress", "wps")):
+            return False
+
+        page = doc[0]
+        pr = page.rect
+        txt = page.get_text("text") or ""
+        if is_garbled_text(txt) or has_arabic(txt):
+            return False
+
+        img_infos = page.get_image_info(xrefs=False) or []
+        if not txt.strip():
+            has_fullpage_img = any(
+                (pymupdf.Rect(inf["bbox"]) & pr).width >= pr.width * 0.70
+                and (pymupdf.Rect(inf["bbox"]) & pr).height >= pr.height * 0.70
+                for inf in img_infos
+                if inf.get("bbox")
+            )
+            if has_fullpage_img and len(page.get_drawings()) <= 4:
                 return False
 
-            img_infos = page.get_image_info(xrefs=False) or []
-            if not txt.strip():
-                has_fullpage_img = any(
-                    (pymupdf.Rect(inf["bbox"]) & pr).width >= pr.width * 0.70
-                    and (pymupdf.Rect(inf["bbox"]) & pr).height >= pr.height * 0.70
-                    for inf in img_infos
-                    if inf.get("bbox")
-                )
-                if has_fullpage_img and len(page.get_drawings()) <= 4:
-                    return False
-
-            if len(candidate_table_pages) < 5:
-                for inf in img_infos:
-                    bbox = inf.get("bbox")
-                    if not bbox:
-                        continue
-                    ir = pymupdf.Rect(bbox) & pr
-                    if ir.width >= 110.0 and ir.height >= 60.0:
-                        candidate_table_pages.append(pi)
-                        break
-
-        if candidate_table_pages:
-            with tempfile.TemporaryDirectory(prefix="cdrop_chk_") as tmp:
-                for pi in candidate_table_pages:
-                    rtables, _ = detect_raster_tables_on_page(doc[pi], doc, tmp, existing_tables=None)
+        for inf in img_infos:
+            bbox = inf.get("bbox")
+            if not bbox:
+                continue
+            ir = pymupdf.Rect(bbox) & pr
+            if ir.width >= 110.0 and ir.height >= 60.0:
+                with tempfile.TemporaryDirectory(prefix="cdrop_chk_") as tmp:
+                    rtables, _ = detect_raster_tables_on_page(page, doc, tmp, existing_tables=None)
                     if rtables:
                         return False
+                break
 
         return True
     finally:
@@ -1654,15 +1837,20 @@ def repair_pdf_for_vector_edit(pdf_path: str, out_pdf: str) -> tuple[str, str]:
         return out_pdf, "direct_copy"
 
 
-def convert_pdf_to_ai(pdf_path: str, out_ai: str) -> dict[str, Any]:
+def convert_pdf_to_ai(
+    pdf_path: str,
+    out_ai: str,
+    docx_fix_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Convert ANY PDF into a 100% Human-Editable .ai via two-path smart routing:
-    - Path A (Clean Vector PDF): preserves native gradients, CMYK, shading streams, compound paths & exact typography
-    - Path B (Broken-CMap / Raster-Table / Scanned PDF): full structural repair, table reconstruction & OCR rescue.
+    - Path A (Single-page clean Latin/graphic Vector PDF): preserves native gradients, shading & compound paths
+    - Path B (Multi-page / Office / Arabic / Broken-CMap / Raster-Table / Scanned PDF): builds a TRUE NATIVE
+      multi-artboard Illustrator .ai with real layers, live editable Arabic/English areaText, and vector tables!
     """
     os.makedirs(os.path.dirname(os.path.abspath(out_ai)), exist_ok=True)
 
-    # Path A: Clean vector PDF
-    if is_clean_vector_pdf(pdf_path):
+    # Path A: Single-page clean vector artwork
+    if not docx_fix_map and is_clean_vector_pdf(pdf_path):
         doc_probe = pymupdf.open(pdf_path)
         page_count = doc_probe.page_count
         doc_probe.close()
@@ -1696,9 +1884,9 @@ def convert_pdf_to_ai(pdf_path: str, out_ai: str) -> dict[str, Any]:
         finally:
             doc.close()
 
-    # Path B: Broken-CMap / Raster-Table / Scanned PDF
+    # Path B: Multi-page / Office / Arabic / Broken-CMap / Raster-Table / Scanned PDF -> TRUE NATIVE .ai!
     with tempfile.TemporaryDirectory(prefix="cdrop_pdf2ai_") as tmp:
-        scene = _extract_structured_scene(pdf_path, tmp)
+        scene = _extract_structured_scene(pdf_path, tmp, docx_fix_map=docx_fix_map)
         n_pages = len(scene["pages"])
         n_tables = sum(len(p["tables"]) for p in scene["pages"])
 
