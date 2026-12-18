@@ -858,6 +858,7 @@ html, body {
 .pdf-stage {
   flex: 1;
   overflow: auto;
+  overflow-anchor: none;
   padding: 20px;
   display: flex;
   flex-direction: column;
@@ -889,6 +890,7 @@ html, body {
   overflow: hidden;
   flex-shrink: 0;
   margin-inline: auto;
+  contain: layout style;
 }
 
 .pdf-stage:not(.scroll-mode):not(.facing-row) .page-sheet {
@@ -955,6 +957,7 @@ html, body {
 .thumbs-list {
   flex: 1;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 8px 2px 14px;
   display: flex;
   flex-direction: column;
@@ -974,6 +977,7 @@ html, body {
   gap: 4px;
   user-select: none;
   touch-action: none;
+  contain: layout style;
   transition: border-color 0.12s, background 0.12s, opacity 0.12s;
 }
 

@@ -39,6 +39,7 @@ DIALOG_HELPER = os.path.join(APP_DIR, "dialog_helper.py")
 class StudioHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
 
     def __init__(
         self,
@@ -870,22 +871,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     cur_p = max(1, int((qs.get("current_page", ["1"])[0] or "1")))
                     match_sz = (qs.get("match_page_size", ["1"])[0] or "1").strip().lower() not in ("0", "false", "no")
                     img_name, img_raw = self._read_uploaded_pdf()
-                    src_bytes = store.get_bytes(doc_id)
 
-                    target_rect = None
-                    n_main = 1
-                    with pymupdf.open(stream=src_bytes, filetype="pdf") as mdoc:
-                        n_main = max(1, len(mdoc))
-                        ref_idx = min(n_main - 1, max(0, cur_p - 1))
-                        if match_sz and len(mdoc) > 0:
-                            rr = mdoc[ref_idx].rect
-                            target_rect = (float(rr.width), float(rr.height))
+                    cur_info = store.get_doc_info(doc_id)
+                    n_main = max(1, int(cur_info.get("page_count") or 1))
+                    target_rect = store.get_page_rect(doc_id, cur_p) if match_sz else None
 
                     img_pdf_bytes, added_n = pdf_ops.image_bytes_to_pdf_bytes(
                         img_raw, img_name, target_page_rect=target_rect
                     )
-                    out_b, meta = pdf_ops.insert_pages(
-                        src_bytes,
+                    upd, meta = store.apply_insert_pages_fast(
+                        doc_id,
                         {
                             "insert_type": "from_file",
                             "where": where,
@@ -893,21 +888,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             "count": 1,
                         },
                         source_pdf_bytes=img_pdf_bytes,
+                        action_label=f"إضافة صورة: {img_name}",
                     )
-                    if where == "end":
+                    if where in ("end", "after_last"):
                         inserted_page = n_main + 1
-                    elif where == "start":
+                    elif where in ("start", "before_first"):
                         inserted_page = 1
                     elif where == "before_current":
                         inserted_page = min(n_main, cur_p)
                     else:
                         inserted_page = min(n_main, cur_p) + 1
-                    upd = store.commit_mutation(
-                        doc_id,
-                        out_b,
-                        f"إضافة صورة: {img_name}",
-                        source_order=meta.get("source_order"),
-                    )
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -921,43 +911,117 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     )
                     return
 
+                if sub == "ops" and len(parts) >= 5 and parts[4] == "insert-images":
+                    body_imgs = self._read_json()
+                    images_list = body_imgs.get("images") or []
+                    if not images_list:
+                        raise ValueError("لم يتم إرسال أي صور للإضافة.")
+                    where = str(body_imgs.get("where") or "after_current").strip().lower()
+                    cur_p = max(1, int(body_imgs.get("current_page") or 1))
+                    match_sz = bool(body_imgs.get("match_page_size", True))
+
+                    cur_info = store.get_doc_info(doc_id)
+                    n_main = max(1, int(cur_info.get("page_count") or 1))
+                    target_rect = store.get_page_rect(doc_id, cur_p) if match_sz else None
+
+                    merged_imgs = pymupdf.open()
+                    added_total = 0
+                    first_name = ""
+                    try:
+                        for item in images_list:
+                            iname = str(item.get("name") or "image.png")
+                            if not first_name:
+                                first_name = iname
+                            raw_img = base64.b64decode(item.get("data_base64") or "")
+                            if not raw_img:
+                                continue
+                            one_pdf, cnt = pdf_ops.image_bytes_to_pdf_bytes(
+                                raw_img, iname, target_page_rect=target_rect
+                            )
+                            with pymupdf.open(stream=one_pdf, filetype="pdf") as one_doc:
+                                merged_imgs.insert_pdf(one_doc)
+                            added_total += cnt
+                        if len(merged_imgs) == 0:
+                            raise ValueError("تعذر قراءة الصور المرسلة.")
+                        batch_pdf_bytes = merged_imgs.tobytes(garbage=0)
+                    finally:
+                        merged_imgs.close()
+
+                    lbl = f"إضافة صورة: {first_name}" if added_total == 1 else f"إضافة {added_total} صور"
+                    upd, meta = store.apply_insert_pages_fast(
+                        doc_id,
+                        {
+                            "insert_type": "from_file",
+                            "where": where,
+                            "current_page": min(n_main, cur_p),
+                            "count": 1,
+                        },
+                        source_pdf_bytes=batch_pdf_bytes,
+                        action_label=lbl,
+                    )
+                    if where in ("end", "after_last"):
+                        inserted_page = n_main + 1
+                    elif where in ("start", "before_first"):
+                        inserted_page = 1
+                    elif where == "before_current":
+                        inserted_page = min(n_main, cur_p)
+                    else:
+                        inserted_page = min(n_main, cur_p) + 1
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "updated_doc": upd,
+                            "inserted_page": inserted_page,
+                            "added_count": added_total,
+                            "meta": meta,
+                            "all_docs": store.list_docs(),
+                        },
+                    )
+                    return
+
                 body = self._read_json()
-                src_bytes = store.get_bytes(doc_id)
                 src_name = store.get_name(doc_id)
+                _src_bytes_box: list[Optional[bytes]] = [None]
+
+                def get_src_bytes() -> bytes:
+                    if _src_bytes_box[0] is None:
+                        _src_bytes_box[0] = store.get_bytes(doc_id)
+                    return _src_bytes_box[0]
 
                 if sub == "preview" and len(parts) >= 5:
                     kind = parts[4]
                     if kind == "booklet":
-                        self._send_json(HTTPStatus.OK, {"ok": True, "preview": pdf_ops.compute_booklet_preview(src_bytes, body)})
+                        self._send_json(HTTPStatus.OK, {"ok": True, "preview": pdf_ops.compute_booklet_preview(get_src_bytes(), body)})
                         return
                     if kind == "grid":
                         self._send_json(
                             HTTPStatus.OK,
-                            {"ok": True, "preview": pdf_ops.compute_grid_layout(src_bytes, mode=body.get("mode", "step_repeat"), opts=body)},
+                            {"ok": True, "preview": pdf_ops.compute_grid_layout(get_src_bytes(), mode=body.get("mode", "step_repeat"), opts=body)},
                         )
                         return
                     if kind == "trim-shift":
-                        self._send_json(HTTPStatus.OK, {"ok": True, "preview": pdf_ops.compute_trim_shift_preview(src_bytes, body)})
+                        self._send_json(HTTPStatus.OK, {"ok": True, "preview": pdf_ops.compute_trim_shift_preview(get_src_bytes(), body)})
                         return
                     if kind == "print":
                         dims = store.get_page_trim_dims(doc_id)
                         self._send_json(HTTPStatus.OK, {"ok": True, "preview": printer.compute_print_preview_from_dims(dims, body)})
                         return
                     if kind == "slides":
-                        self._send_json(HTTPStatus.OK, {"ok": True, "preview": pdf_ops.compute_slides_layout(src_bytes, body)})
+                        self._send_json(HTTPStatus.OK, {"ok": True, "preview": pdf_ops.compute_slides_layout(get_src_bytes(), body)})
                         return
                     if kind == "resize-place":
-                        self._send_json(HTTPStatus.OK, {"ok": True, "preview": pdf_ops.compute_resize_place_layout(src_bytes, body)})
+                        self._send_json(HTTPStatus.OK, {"ok": True, "preview": pdf_ops.compute_resize_place_layout(get_src_bytes(), body)})
                         return
                     if kind == "compress":
-                        self._send_json(HTTPStatus.OK, {"ok": True, "preview": pdf_ops.inspect_compress_potential(src_bytes, body)})
+                        self._send_json(HTTPStatus.OK, {"ok": True, "preview": pdf_ops.inspect_compress_potential(get_src_bytes(), body)})
                         return
 
                 if sub == "clipboard" and len(parts) >= 5 and parts[4] == "copy":
                     pages = [int(p) for p in (body.get("pages") or [])]
                     if not pages and body.get("page"):
                         pages = [int(body["page"])]
-                    ext_b = pdf_ops.extract_pages_pdf(src_bytes, pages)
+                    ext_b = store.extract_pages_fast(doc_id, pages)
                     tinfo = store.put_temp_file(f"clipboard_{src_name}", ext_b)
                     self._send_json(
                         HTTPStatus.OK,
@@ -976,6 +1040,40 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
                 if sub == "ops" and len(parts) >= 5:
                     op = parts[4]
+                    if op == "page-tools":
+                        upd, meta = store.apply_page_tools_fast(doc_id, body)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "updated_doc": upd, "meta": meta, "all_docs": store.list_docs()})
+                        return
+
+                    if op == "insert-pages":
+                        ext_bytes = None
+                        if body.get("source_temp_id"):
+                            _tname, ext_bytes = store.get_temp_file(body["source_temp_id"])
+                        elif body.get("source_doc_id"):
+                            ext_bytes = store.get_bytes(body["source_doc_id"])
+                        elif body.get("source_file_path"):
+                            with open(body["source_file_path"], "rb") as f:
+                                ext_bytes = f.read()
+                        where_norm = str(body.get("where") or "after_current").strip().lower()
+                        if where_norm != "as_new_doc" and not body.get("create_new", False):
+                            upd, meta = store.apply_insert_pages_fast(
+                                doc_id, body, source_pdf_bytes=ext_bytes, action_label="إدراج صفحات"
+                            )
+                            self._send_json(HTTPStatus.OK, {"ok": True, "updated_doc": upd, "meta": meta, "all_docs": store.list_docs()})
+                            return
+                        src_bytes = get_src_bytes()
+                        out_b, meta = pdf_ops.insert_pages(src_bytes, body, source_pdf_bytes=ext_bytes)
+                        created = store.create_derived_batch(
+                            [(_safe_filename(src_name, "صفحات_مدرجة"), out_b)],
+                            origin_doc_id=doc_id,
+                            action_label="إدراج صفحات",
+                            origin_source_bytes=src_bytes,
+                            origin_source_name=src_name,
+                        )
+                        self._send_json(HTTPStatus.OK, {"ok": True, "created_docs": created, "meta": meta, "all_docs": store.list_docs()})
+                        return
+
+                    src_bytes = get_src_bytes()
                     if op == "slides":
                         out_b, meta = pdf_ops.create_slides_handout(src_bytes, body)
                         lbl = f"سلايدات ({meta['slides_per_sheet']})"
@@ -1167,35 +1265,6 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             self._send_json(HTTPStatus.OK, {"ok": True, "updated_doc": upd, "meta": meta, "all_docs": store.list_docs()})
                         return
 
-                    if op == "insert-pages":
-                        ext_bytes = None
-                        if body.get("source_temp_id"):
-                            _tname, ext_bytes = store.get_temp_file(body["source_temp_id"])
-                        elif body.get("source_doc_id"):
-                            ext_bytes = store.get_bytes(body["source_doc_id"])
-                        elif body.get("source_file_path"):
-                            with open(body["source_file_path"], "rb") as f:
-                                ext_bytes = f.read()
-                        out_b, meta = pdf_ops.insert_pages(src_bytes, body, source_pdf_bytes=ext_bytes)
-                        if meta.get("as_new_doc") or body.get("create_new", False):
-                            created = store.create_derived_batch(
-                                [(_safe_filename(src_name, "صفحات_مدرجة"), out_b)],
-                                origin_doc_id=doc_id,
-                                action_label="إدراج صفحات",
-                                origin_source_bytes=src_bytes,
-                                origin_source_name=src_name,
-                            )
-                            self._send_json(HTTPStatus.OK, {"ok": True, "created_docs": created, "meta": meta, "all_docs": store.list_docs()})
-                        else:
-                            upd = store.commit_mutation(
-                                doc_id,
-                                out_b,
-                                "إدراج صفحات",
-                                source_order=meta.get("source_order"),
-                            )
-                            self._send_json(HTTPStatus.OK, {"ok": True, "updated_doc": upd, "meta": meta, "all_docs": store.list_docs()})
-                        return
-
                     if op == "bleed":
                         out_b, meta = pdf_ops.define_bleed(src_bytes, body)
                         upd = store.commit_mutation(
@@ -1203,26 +1272,6 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             out_b,
                             "تعديل البليد",
                             invalidated_indices=meta.get("affected_indices"),
-                        )
-                        self._send_json(HTTPStatus.OK, {"ok": True, "updated_doc": upd, "meta": meta, "all_docs": store.list_docs()})
-                        return
-
-                    if op == "page-tools":
-                        out_b, meta = pdf_ops.page_tools(src_bytes, body)
-                        label_map = {
-                            "duplicate": "تكرار صفحات",
-                            "move": "نقل صفحات",
-                            "delete": "حذف صفحات",
-                            "rotate": "تدوير صفحات",
-                            "reorder": "ترتيب صفحات",
-                            "copy_to": "نسخ صفحة بالسحب",
-                        }
-                        upd = store.commit_mutation(
-                            doc_id,
-                            out_b,
-                            label_map.get(meta.get("action", ""), "تعديل صفحات"),
-                            source_order=meta.get("source_order"),
-                            invalidated_indices=meta.get("rotated_indices"),
                         )
                         self._send_json(HTTPStatus.OK, {"ok": True, "updated_doc": upd, "meta": meta, "all_docs": store.list_docs()})
                         return

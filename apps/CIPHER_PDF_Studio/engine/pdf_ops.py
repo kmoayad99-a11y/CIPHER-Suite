@@ -1086,7 +1086,7 @@ def image_bytes_to_pdf_bytes(
 
         if len(out_doc) == 0:
             raise ValueError(f"تعذر قراءة الصورة: {filename or 'image'}")
-        return out_doc.tobytes(garbage=3, deflate=True), len(out_doc)
+        return out_doc.tobytes(garbage=0), len(out_doc)
     finally:
         out_doc.close()
 

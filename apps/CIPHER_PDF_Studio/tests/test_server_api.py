@@ -638,6 +638,44 @@ class TestServerApi(unittest.TestCase):
         _, u_r = self.req_json("POST", f"/api/docs/{did}/undo", {})
         self.assertEqual([p["key"] for p in u_r["doc"]["pages"]], keys_rot)
 
+        # 8. Batch insert-images inserts multiple images in ONE mutation + materializes valid PDF!
+        import base64
+        b64_img = base64.b64encode(img_buf.getvalue()).decode("ascii")
+        _, batch_r = self.req_json(
+            "POST",
+            f"/api/docs/{did}/ops/insert-images",
+            {
+                "images": [
+                    {"name": "b1.jpg", "data_base64": b64_img},
+                    {"name": "b2.jpg", "data_base64": b64_img},
+                ],
+                "where": "after_current",
+                "current_page": 1,
+                "match_page_size": True,
+            },
+        )
+        self.assertEqual(batch_r["added_count"], 2)
+        self.assertEqual(batch_r["inserted_page"], 2)
+        self.assertEqual(batch_r["updated_doc"]["page_count"], len(keys_rot) + 2)
+        # Verify rotation metadata on page 1 (originally portrait 300x420 -> rotated 90 deg -> 420x300)
+        p1_meta = batch_r["updated_doc"]["pages"][0]
+        self.assertEqual(p1_meta["rotation"], 90)
+        self.assertGreater(p1_meta["width_pt"], p1_meta["height_pt"])
+
+        # 9. Materialized /pdf download must match the exact virtual page plan (count, rotation, images, order)!
+        st_pdf, _, pdf_out = self.req_bytes("GET", f"/api/docs/{did}/pdf")
+        self.assertEqual(st_pdf, 200)
+        with pymupdf.open(stream=pdf_out, filetype="pdf") as mdoc:
+            self.assertEqual(len(mdoc), len(keys_rot) + 2)
+            self.assertEqual(int(mdoc[0].rotation) % 360, 90)
+            self.assertGreater(mdoc[0].rect.width, mdoc[0].rect.height)
+            self.assertGreaterEqual(len(mdoc[1].get_images()), 1)
+            self.assertGreaterEqual(len(mdoc[2].get_images()), 1)
+
+        # 10. Fast clipboard copy extracts the rotated page accurately without materializing full doc
+        _, cb_r = self.req_json("POST", f"/api/docs/{did}/clipboard/copy", {"pages": [1]})
+        self.assertEqual(cb_r["clipboard"]["page_count"], 1)
+
         self.req_json("DELETE", f"/api/docs/{did}")
 
 
