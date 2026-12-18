@@ -45,7 +45,12 @@
     if (window.__adobe_cep__ && typeof window.__adobe_cep__.getSystemPath === "function") {
       try {
         var sysPath = window.__adobe_cep__.getSystemPath("extension");
-        if (sysPath) return sysPath.replace(/^file:\/\/\//, "");
+        if (sysPath) {
+          var clean = sysPath.replace(/^file:\/\//i, "");
+          if (/^\/[A-Za-z]:/.test(clean)) clean = clean.slice(1);
+          try { clean = decodeURIComponent(clean); } catch (eDec) {}
+          return clean;
+        }
       } catch (e) {}
     }
     if (typeof __dirname !== "undefined") {
@@ -72,7 +77,7 @@
 
   function ensureHostLoaded() {
     if (state.hostLoaded) return Promise.resolve("ready");
-    var hostPath = path.join(getExtensionRoot(), "jsx", "host.jsx").replace(/\\/g, "/");
+    var hostPath = path.join(getExtensionRoot(), "jsx", "host.jsx").replace(/\\/g, "/").replace(/"/g, '\\"');
     var probe = 'try { if (typeof BulkNamesHost === "undefined") { $.evalFile("' + hostPath + '"); } (typeof BulkNamesHost !== "undefined") ? "ready" : "ERR:Host not defined"; } catch (e) { "ERR:" + e.message + (e.line ? " (line " + e.line + ")" : ""); }';
     return evalScriptRaw(probe).then(function (res) {
       if (res !== "ready") {
@@ -83,7 +88,7 @@
     });
   }
 
-  function callHost(fnName, payloadObj) {
+  function callHost(fnName, payloadObj, isRetry) {
     return ensureHostLoaded().then(function () {
       var callExpr;
       if (payloadObj === undefined) {
@@ -100,6 +105,12 @@
           return { ok: false, error: "استجابة غير صالحة: " + raw };
         }
       });
+    }).catch(function (err) {
+      if (!isRetry && err && String(err.message || err).indexOf("EvalScript") !== -1) {
+        state.hostLoaded = false;
+        return callHost(fnName, payloadObj, true);
+      }
+      throw err;
     });
   }
 

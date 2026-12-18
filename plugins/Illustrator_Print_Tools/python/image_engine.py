@@ -15,6 +15,7 @@ import json
 import math
 import os
 import sys
+import threading
 
 import cv2
 import numpy as np
@@ -24,16 +25,53 @@ from skimage import measure
 
 PT_PER_MM = 2.83464567
 _REMBG_SESSIONS = {}
+_SESSION_LOCK = threading.Lock()
 _KEEP_SESSIONS_WARM = False
+
+
+def _rembg_cache_dirs():
+    home = os.path.expanduser("~")
+    dirs = [
+        os.path.join(home, ".rembg", "models"),
+        os.path.join(home, ".u2net"),
+    ]
+    u2net_home = os.environ.get("U2NET_HOME")
+    if u2net_home:
+        dirs.insert(0, u2net_home)
+    return dirs
+
+
+def _is_rembg_model_cached(model_name, min_bytes=50_000_000):
+    fname = f"{model_name}.onnx"
+    for d in _rembg_cache_dirs():
+        p = os.path.join(d, fname)
+        if os.path.isfile(p) and os.path.getsize(p) >= min_bytes:
+            return True
+    return False
+
+
+def _remove_corrupt_rembg_cache(model_name):
+    fname = f"{model_name}.onnx"
+    removed = False
+    for d in _rembg_cache_dirs():
+        p = os.path.join(d, fname)
+        if os.path.isfile(p):
+            try:
+                os.remove(p)
+                removed = True
+            except Exception:
+                pass
+    return removed
 
 
 def _make_ort_sess_opts():
     """Create CPU-tuned ONNX Runtime SessionOptions tuned to the P-core sweet spot."""
     try:
         import onnxruntime as ort
+        # Silence C++ ONNX Runtime stderr warnings globally to prevent Windows CEP pipe deadlocks
+        ort.set_default_logger_severity(3)
         so = ort.SessionOptions()
         cpu_n = os.cpu_count() or 8
-        # Empirical sweet spot on Intel hybrid P+E CPUs (avoids E-core barrier slowdown at 20+)
         so.intra_op_num_threads = min(12, max(4, cpu_n // 2))
         so.inter_op_num_threads = 1
         so.log_severity_level = 3
@@ -44,30 +82,38 @@ def _make_ort_sess_opts():
 
 
 def _get_rembg_session(model_name):
-    """Lazily initialize and cache a rembg segmentation session with tuned CPU threads."""
-    if model_name in _REMBG_SESSIONS:
-        return _REMBG_SESSIONS[model_name]
-    import rembg
-    so = _make_ort_sess_opts()
-    if so is not None:
-        sess = rembg.new_session(model_name, sess_opts=so)
-    else:
-        sess = rembg.new_session(model_name)
-    _REMBG_SESSIONS[model_name] = sess
-    return sess
+    """Lazily initialize and cache a rembg segmentation session with corrupt-cache recovery."""
+    with _SESSION_LOCK:
+        if model_name in _REMBG_SESSIONS:
+            return _REMBG_SESSIONS[model_name]
+        import rembg
+        so = _make_ort_sess_opts()
+        try:
+            sess = rembg.new_session(model_name, sess_opts=so) if so is not None else rembg.new_session(model_name)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if any(tok in msg for tok in ("protobuf", "invalid", "corrupt", "failed to load", "unexpected eof")):
+                if _remove_corrupt_rembg_cache(model_name):
+                    sess = rembg.new_session(model_name, sess_opts=so) if so is not None else rembg.new_session(model_name)
+                else:
+                    raise
+            else:
+                raise
+        _REMBG_SESSIONS[model_name] = sess
+        return sess
 
 
 def _release_rembg_sessions(force=False):
-    """Release cached ONNX sessions (keeps fast models warm in persistent worker mode unless forced)."""
-    if _KEEP_SESSIONS_WARM and not force:
-        # Only evict giant ~1GB models to keep RAM comfortable while preserving fast warm models
-        for heavy in ("birefnet-massive", "birefnet-general", "bria-rmbg"):
-            _REMBG_SESSIONS.pop(heavy, None)
-        gc.collect()
-        return
-    if _REMBG_SESSIONS:
-        _REMBG_SESSIONS.clear()
-        gc.collect()
+    """Release cached ONNX sessions (keeps BiRefNet-Lite warm in persistent worker mode unless forced)."""
+    with _SESSION_LOCK:
+        if _KEEP_SESSIONS_WARM and not force:
+            for heavy in ("birefnet-massive", "birefnet-general", "bria-rmbg"):
+                _REMBG_SESSIONS.pop(heavy, None)
+            gc.collect()
+            return
+        if _REMBG_SESSIONS:
+            _REMBG_SESSIONS.clear()
+            gc.collect()
 
 
 def load_rgba(image_path):
@@ -967,18 +1013,7 @@ def _extract_ai_alpha_mask(rgba, high_precision=False, matrix_angle_deg=0.0):
         primary_name = ""
         m_biref = None
 
-        # Check outer border uniformity to decide if ultra-fast ISNet (0.55s) suffices cleanly
-        # before escalating to warm BiRefNet-General-Lite (~5s) on complex photo backgrounds.
-        border_strip = np.concatenate([
-            work_rgba[0, :, :3],
-            work_rgba[-1, :, :3],
-            work_rgba[:, 0, :3],
-            work_rgba[:, -1, :3],
-        ], axis=0).astype(np.float32)
-        border_std = float(np.max(np.std(border_strip, axis=0))) if border_strip.size > 0 else 99.0
-
         if high_precision:
-            # Maximum-precision dual flagship ensemble: BiRefNet-Massive (928MB) + BRIA RMBG-2.0 (1.02GB)
             model_order = (
                 "birefnet-massive",
                 "birefnet-general",
@@ -988,26 +1023,12 @@ def _extract_ai_alpha_mask(rgba, high_precision=False, matrix_angle_deg=0.0):
                 "u2net",
             )
         else:
-            # Turbo smart AI mode:
-            # 1) On clean/uniform/studio backdrops (border_std <= 18), try ultra-fast warm ISNet (~0.55s!)
-            #    and immediately accept if high-confidence; auto-escalate to warm BiRefNet-Lite if uncertain.
-            # 2) On complex real-world photo backgrounds (border_std > 18), go straight to warm BiRefNet-Lite (~5s).
-            if border_std <= 18.0:
-                try:
-                    m_fast = _run_rembg_at_rotation(work_rgba, "isnet-general-use", 0 if abs(ang_norm) < 65.0 else (1 if ang_norm > 0 else 3))
-                    _sf, _fgf, _uncf, _hif, _ccf = _score_ai_mask_quality(m_fast)
-                    if _uncf <= 0.032 and _hif >= 0.92 and 0.03 <= _fgf <= 0.92 and _ccf <= 2:
-                        m_biref = m_fast
-                        work_mask = m_fast
-                        primary_name = "isnet-general-use"
-                        engine_used = "rembg:isnet-general-use"
-                        primary_ok = True
-                except Exception:
-                    pass
+            # Always start with SOTA BiRefNet-General-Lite (far cleaner contour edges than legacy ISNet)
             model_order = (
                 "birefnet-general-lite",
-                "isnet-general-use",
                 "birefnet-massive",
+                "bria-rmbg",
+                "isnet-general-use",
                 "u2net",
             )
 
@@ -1066,6 +1087,24 @@ def _extract_ai_alpha_mask(rgba, high_precision=False, matrix_angle_deg=0.0):
                     break
                 except Exception:
                     continue
+
+        # Auto-escalate uncertain/fragmented BiRefNet-Lite masks to cached BiRefNet-Massive
+        if (not high_precision) and primary_ok and primary_name == "birefnet-general-lite":
+            s_cur, fg_cur, unc_cur, hi_cur, cc_cur = _score_ai_mask_quality(work_mask)
+            needs_upgrade = (unc_cur > 0.026) or (hi_cur < 0.935) or (fg_cur < 0.025) or (cc_cur >= 3)
+            if needs_upgrade and _is_rembg_model_cached("birefnet-massive"):
+                try:
+                    m_up = _run_rembg_at_rotation(work_rgba, "birefnet-massive", best_cw_steps)
+                    s_up = _score_ai_mask_quality(m_up)[0]
+                    if s_up > s_cur + 0.01:
+                        work_mask = m_up
+                        m_biref = m_up
+                        primary_name = "birefnet-massive"
+                        engine_used = "rembg:birefnet-massive"
+                except Exception:
+                    pass
+                finally:
+                    _release_rembg_sessions()
 
         # Run dual flagship BRIA RMBG-2.0 consensus when high_precision (ai_hd) is requested
         if high_precision and primary_ok and primary_name != "bria-rmbg":
@@ -1170,8 +1209,24 @@ def _decontaminate_and_clean_cutout(orig_rgba, raw_alpha):
     ).astype(np.uint8)
     clean_alpha = np.minimum(orig_rgba[:, :, 3], clean_alpha)
 
-    fg_mask = (clean_alpha >= 36).astype(np.uint8) * 255
-    dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    # Separate crisp contour core (>=112, ~44% opacity) from feathered PNG cutout alpha
+    # so faint AI shadow/hair haze never bulges or spikes vector CutContour lines.
+    fg_mask = (clean_alpha >= 112).astype(np.uint8) * 255
+    inv_fg = (fg_mask == 0).astype(np.uint8)
+    n_h, h_lbl, h_st, _ = cv2.connectedComponentsWithStats(inv_fg, connectivity=4)
+    ih, iw = fg_mask.shape
+    for hid in range(1, n_h):
+        if int(h_st[hid, cv2.CC_STAT_AREA]) > 12:
+            continue
+        hx = int(h_st[hid, cv2.CC_STAT_LEFT])
+        hy = int(h_st[hid, cv2.CC_STAT_TOP])
+        hw = int(h_st[hid, cv2.CC_STAT_WIDTH])
+        hh = int(h_st[hid, cv2.CC_STAT_HEIGHT])
+        if hx <= 0 or hy <= 0 or (hx + hw) >= iw or (hy + hh) >= ih:
+            continue
+        fg_mask[h_lbl == hid] = 255
+
+    dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     halo_keep = cv2.dilate(fg_mask, dil_k) > 0
     clean_alpha = np.where(halo_keep, clean_alpha, 0).astype(np.uint8)
 
@@ -2054,17 +2109,26 @@ def _dispatch_cfg(cfg):
 
 
 def _run_persistent_worker():
-    """Keep ISNet + BiRefNet-Lite warm in RAM and process JSON jobs over stdio with zero cold-load wait."""
+    """Keep BiRefNet-Lite warm in RAM and process JSON jobs over stdio without startup blocking."""
     global _KEEP_SESSIONS_WARM
     _KEEP_SESSIONS_WARM = True
-    # Pre-warm ultra-fast ISNet (~0.35s) immediately so worker is ready in <1s;
-    # warm BiRefNet-Lite lazily on first complex photo and keep it cached in RAM!
     try:
-        _get_rembg_session("isnet-general-use")
+        import onnxruntime as ort
+        ort.set_default_logger_severity(3)
     except Exception:
         pass
+
+    # Signal ready immediately so CEP never hits startup timeouts during AV scans or disk cold loads
     sys.stdout.write(json.dumps({"ready": True}, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+    def _bg_warm():
+        try:
+            _get_rembg_session("birefnet-general-lite")
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg_warm, daemon=True).start()
 
     for raw_line in sys.stdin:
         line = raw_line.strip()

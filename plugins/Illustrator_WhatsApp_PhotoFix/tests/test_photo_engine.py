@@ -494,6 +494,61 @@ class TestPhotoEngine(unittest.TestCase):
             self.assertEqual(im_sm.mode, "RGBA")
             self.assertEqual(int(np.array(im_sm)[2, 2, 3]), 0)
 
+    def test_08_worker_fast_ready_and_clean_stderr(self):
+        """Persistent --worker signals ready immediately (<5s) and suppresses ONNX stderr flood."""
+        import time
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(
+            [sys.executable, "-u", ENGINE_PATH, "--worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        try:
+            ready_line = proc.stdout.readline()
+            dt = time.perf_counter() - t0
+            self.assertLess(dt, 5.0, f"PhotoFix worker took too long to signal ready: {dt:.2f}s")
+            self.assertTrue(json.loads(ready_line).get("ready"))
+
+            im = Image.new("RGB", (180, 140), (240, 240, 240))
+            ImageDraw.Draw(im).rectangle([30, 30, 150, 110], fill=(40, 90, 180))
+            blur_arr = cv2.GaussianBlur(np.array(im), (0, 0), 2.0)
+            in_p = os.path.join(self.tmp_dir, "w_blur.png")
+            out_img = os.path.join(self.tmp_dir, "w_enh.png")
+            out_json = os.path.join(self.tmp_dir, "w_res.json")
+            Image.fromarray(blur_arr, "RGB").save(in_p, "PNG")
+
+            proc.stdin.write(json.dumps({
+                "id": "p1",
+                "out_path": out_json,
+                "config": {
+                    "mode": "enhance",
+                    "image_path": in_p,
+                    "output_path": out_img,
+                    "preset": "photo",
+                    "upscale": 2,
+                    "dejpeg": 4,
+                    "sharpen": 5,
+                    "color_boost": 2,
+                },
+            }) + "\n")
+            proc.stdin.flush()
+            resp = json.loads(proc.stdout.readline())
+            self.assertEqual(resp["id"], "p1")
+            self.assertTrue(resp["result"]["ok"])
+            self.assertTrue(resp["result"].get("deblur_used"))
+
+            proc.stdin.write("__EXIT__\n")
+            proc.stdin.flush()
+            _, err_txt = proc.communicate(timeout=15)
+            self.assertLess(len(err_txt), 4096, f"ONNX stderr spam exceeded 4KB ({len(err_txt)} bytes): {err_txt[:300]}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

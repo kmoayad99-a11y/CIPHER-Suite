@@ -21,6 +21,7 @@
     workerProc: null,
     workerReady: false,
     workerBuf: "",
+    workerStderrTail: "",
     workerSeq: 1,
     workerPending: {},
     workerStartPromise: null
@@ -80,7 +81,12 @@
     if (window.__adobe_cep__ && typeof window.__adobe_cep__.getSystemPath === "function") {
       try {
         var sysPath = window.__adobe_cep__.getSystemPath("extension");
-        if (sysPath) return sysPath.replace(/^file:\/\/\//, "");
+        if (sysPath) {
+          var clean = sysPath.replace(/^file:\/\//i, "");
+          if (/^\/[A-Za-z]:/.test(clean)) clean = clean.slice(1);
+          try { clean = decodeURIComponent(clean); } catch (eDec) {}
+          return clean;
+        }
       } catch (e) {}
     }
     if (typeof __dirname !== "undefined") {
@@ -107,7 +113,7 @@
 
   function ensureHostLoaded() {
     if (state.hostLoaded) return Promise.resolve("ready");
-    var hostPath = path.join(getExtensionRoot(), "jsx", "host.jsx").replace(/\\/g, "/");
+    var hostPath = path.join(getExtensionRoot(), "jsx", "host.jsx").replace(/\\/g, "/").replace(/"/g, '\\"');
     var probe = 'try { if (typeof PrintShopHost === "undefined") { $.evalFile("' + hostPath + '"); } (typeof PrintShopHost !== "undefined") ? "ready" : "ERR:Host not defined"; } catch (e) { "ERR:" + e.message + (e.line ? " (line " + e.line + ")" : ""); }';
     return evalScriptRaw(probe).then(function (res) {
       if (res !== "ready") {
@@ -118,7 +124,7 @@
     });
   }
 
-  function callHost(fnName, payloadObj) {
+  function callHost(fnName, payloadObj, isRetry) {
     return ensureHostLoaded().then(function () {
       var callExpr;
       if (payloadObj === undefined) {
@@ -135,42 +141,76 @@
           return { ok: false, error: "استجابة غير صالحة: " + raw };
         }
       });
+    }).catch(function (err) {
+      if (!isRetry && err && String(err.message || err).indexOf("EvalScript") !== -1) {
+        state.hostLoaded = false;
+        return callHost(fnName, payloadObj, true);
+      }
+      throw err;
     });
+  }
+
+  function buildPythonCandidates() {
+    var local = process.env.LOCALAPPDATA || "";
+    var prog = process.env.ProgramFiles || "C:\\Program Files";
+    var raw = [];
+    var vers = ["312", "311", "313", "310"];
+    for (var i = 0; i < vers.length; i++) {
+      if (local) raw.push(path.join(local, "Programs", "Python", "Python" + vers[i], "python.exe"));
+      raw.push(path.join(prog, "Python" + vers[i], "python.exe"));
+      raw.push("C:\\Python" + vers[i] + "\\python.exe");
+    }
+    raw.push("python", "py");
+    var seen = {};
+    var out = [];
+    for (var j = 0; j < raw.length; j++) {
+      var c = raw[j];
+      if (!c) continue;
+      var k = c.toLowerCase();
+      if (seen[k]) continue;
+      if (c.indexOf("\\") !== -1 && (!fs || !fs.existsSync(c))) continue;
+      seen[k] = true;
+      out.push(c);
+    }
+    return out;
   }
 
   function resolvePythonBin() {
     if (state.cachedPython) return Promise.resolve(state.cachedPython);
-    var localPy312 = path.join(process.env.LOCALAPPDATA || "", "Programs", "Python", "Python312", "python.exe");
-    var candidates = [
-      "C:\\Users\\Dell\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
-      localPy312,
-      "python",
-      "py"
-    ];
+    var candidates = buildPythonCandidates();
 
-    function tryNext(idx) {
-      if (idx >= candidates.length) {
-        return Promise.reject(new Error("تعذر العثور على Python 3 مع مكتبات Pillow/OpenCV."));
-      }
-      var bin = candidates[idx];
-      if (!bin) return tryNext(idx + 1);
-      if (bin.indexOf("\\") !== -1 && !fs.existsSync(bin)) {
-        return tryNext(idx + 1);
-      }
-      return new Promise(function (resolve) {
-        var args = bin === "py" ? ["-3", "-c", "import PIL,cv2,numpy;print('OK')"] : ["-c", "import PIL,cv2,numpy;print('OK')"];
-        childProcess.execFile(bin, args, { windowsHide: true, timeout: 6000 }, function (err, stdout) {
-          if (!err && stdout && stdout.indexOf("OK") !== -1) {
-            state.cachedPython = bin;
-            resolve(bin);
-          } else {
-            resolve(tryNext(idx + 1));
-          }
+    function probeAll(importCode) {
+      function tryNext(idx) {
+        if (idx >= candidates.length) return Promise.resolve(null);
+        var bin = candidates[idx];
+        return new Promise(function (resolve) {
+          var args = bin === "py" ? ["-3", "-c", importCode] : ["-c", importCode];
+          childProcess.execFile(bin, args, { windowsHide: true, timeout: 20000 }, function (err, stdout) {
+            if (!err && stdout && stdout.indexOf("OK") !== -1) {
+              resolve(bin);
+            } else {
+              resolve(tryNext(idx + 1));
+            }
+          });
         });
-      });
+      }
+      return tryNext(0);
     }
 
-    return tryNext(0);
+    // Prefer a Python that has full AI dependencies (rembg + onnxruntime) over a bare Python
+    return probeAll("import PIL,cv2,numpy,skimage,scipy,rembg,onnxruntime;print('OK')").then(function (bin) {
+      if (bin) {
+        state.cachedPython = bin;
+        return bin;
+      }
+      return probeAll("import PIL,cv2,numpy,skimage,scipy;print('OK')").then(function (fb) {
+        if (fb) {
+          state.cachedPython = fb;
+          return fb;
+        }
+        throw new Error("تعذر العثور على Python 3 مع مكتبات Pillow/OpenCV/rembg.");
+      });
+    });
   }
 
   function resetWarmWorker(errMsg) {
@@ -184,7 +224,11 @@
     }
     var keys = Object.keys(pending);
     for (var i = 0; i < keys.length; i++) {
-      try { pending[keys[i]].reject(new Error(errMsg || "توقف محرك الذكاء الاصطناعي.")); } catch (e2) {}
+      var slot = pending[keys[i]];
+      if (slot && slot.timer) clearTimeout(slot.timer);
+      var err = new Error(errMsg || "توقف محرك الذكاء الاصطناعي.");
+      err._workerTransport = true;
+      try { slot.reject(err); } catch (e2) {}
     }
   }
 
@@ -202,10 +246,15 @@
         if (pyBin === "py") args.push("-3");
         args.push("-u", enginePath, "--worker");
 
-        var env = Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" });
+        var env = Object.assign({}, process.env, {
+          PYTHONIOENCODING: "utf-8",
+          PYTHONUNBUFFERED: "1",
+          ORT_LOG_SEVERITY_LEVEL: "3"
+        });
         var proc = childProcess.spawn(pyBin, args, { windowsHide: true, env: env, stdio: ["pipe", "pipe", "pipe"] });
         state.workerProc = proc;
         state.workerBuf = "";
+        state.workerStderrTail = "";
         state.workerReady = false;
 
         var readyResolved = false;
@@ -213,9 +262,19 @@
           if (!readyResolved) {
             readyResolved = true;
             resetWarmWorker("انتهت مهلة تجهيز محرك الذكاء الاصطناعي.");
-            reject(new Error("worker_timeout"));
+            var tErr = new Error("worker_timeout");
+            tErr._workerTransport = true;
+            reject(tErr);
           }
-        }, 20000);
+        }, 30000);
+
+        // Drain stderr so C++/ONNX/rembg logs can never fill the Windows pipe buffer and deadlock
+        if (proc.stderr) {
+          proc.stderr.setEncoding("utf8");
+          proc.stderr.on("data", function (chunk) {
+            state.workerStderrTail = (state.workerStderrTail + chunk).slice(-2048);
+          });
+        }
 
         proc.stdout.setEncoding("utf8");
         proc.stdout.on("data", function (chunk) {
@@ -237,6 +296,7 @@
             if (msg.id && state.workerPending[msg.id]) {
               var slot = state.workerPending[msg.id];
               delete state.workerPending[msg.id];
+              if (slot.timer) clearTimeout(slot.timer);
               var resObj = msg.result || { ok: false, error: "استجابة فارغة من المحرك." };
               if (!resObj.ok) {
                 slot.reject(new Error(resObj.error || "فشل معالجة الصورة."));
@@ -249,19 +309,25 @@
 
         proc.on("error", function (err) {
           clearTimeout(readyTimer);
+          if (err && err.code === "ENOENT") state.cachedPython = null;
           resetWarmWorker(err.message);
           if (!readyResolved) {
             readyResolved = true;
+            err._workerTransport = true;
             reject(err);
           }
         });
 
         proc.on("exit", function () {
           clearTimeout(readyTimer);
-          resetWarmWorker("انقطع الاتصال بمحرك المعالجة.");
+          if (state.workerProc === proc) {
+            resetWarmWorker("انقطع الاتصال بمحرك المعالجة.");
+          }
           if (!readyResolved) {
             readyResolved = true;
-            reject(new Error("worker_exited"));
+            var xErr = new Error("worker_exited");
+            xErr._workerTransport = true;
+            reject(xErr);
           }
         });
       });
@@ -285,13 +351,16 @@
       if (pyBin === "py") args.push("-3");
       args.push(enginePath, "--config", cfgPath, "--out", outPath);
 
-      var env = Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8" });
+      var env = Object.assign({}, process.env, {
+        PYTHONIOENCODING: "utf-8",
+        ORT_LOG_SEVERITY_LEVEL: "3"
+      });
 
       return new Promise(function (resolve, reject) {
         childProcess.execFile(
           pyBin,
           args,
-          { windowsHide: true, maxBuffer: 50 * 1024 * 1024, env: env },
+          { windowsHide: true, maxBuffer: 50 * 1024 * 1024, timeout: 240000, env: env },
           function (err, stdout, stderr) {
             if (fs.existsSync(outPath)) {
               try {
@@ -327,17 +396,29 @@
     return ensureWarmWorker().then(function (proc) {
       return new Promise(function (resolve, reject) {
         var reqId = "r_" + (state.workerSeq++);
-        state.workerPending[reqId] = { resolve: resolve, reject: reject, outPath: outPath };
+        var timer = setTimeout(function () {
+          if (state.workerPending[reqId]) {
+            delete state.workerPending[reqId];
+            resetWarmWorker("انتهت مهلة معالجة الصورة — أُعيد تشغيل المحرك.");
+            reject(new Error("انتهت مهلة معالجة الصورة (4 دقائق) — حاول مرة أخرى."));
+          }
+        }, 240000);
+        state.workerPending[reqId] = { resolve: resolve, reject: reject, outPath: outPath, timer: timer };
         try {
           proc.stdin.write(JSON.stringify({ id: reqId, config: configObj, out_path: outPath }) + "\n");
         } catch (wErr) {
+          clearTimeout(timer);
           delete state.workerPending[reqId];
           resetWarmWorker(wErr.message);
+          wErr._workerTransport = true;
           reject(wErr);
         }
       });
-    }).catch(function () {
-      return runPythonEngineOneShot(jobDir, configObj);
+    }).catch(function (err) {
+      if (err && err._workerTransport) {
+        return runPythonEngineOneShot(jobDir, configObj);
+      }
+      throw err;
     });
   }
 
@@ -1124,7 +1205,7 @@
             var loadingMsg = (bgMode === "ai_hd")
               ? ("جاري مسح الخلفية بدقة مزدوجة (BiRefNet + BRIA)" + label + "...")
               : (bgMode === "ai"
-                ? ("جاري مسح الخلفية بالذكاء الاصطناعي (BiRefNet-Massive)" + label + "...")
+                ? ("جاري مسح الخلفية بالذكاء الاصطناعي (BiRefNet)" + label + "...")
                 : ("جاري إزالة الخلفية السادة" + label + "..."));
             setStatus(loadingMsg, "loading");
 
@@ -1180,9 +1261,12 @@
           return refreshSelection();
         }).then(function () {
           var engTag = lastEngine ? (" [" + lastEngine.replace("rembg:", "") + "]") : "";
+          var fbWarn = (lastEngine === "grabcut")
+            ? " — ⚠ تنبيه: تعذر تشغيل نموذج AI واستُخدم العزل الاحتياطي"
+            : "";
           setStatus(
-            "تم مسح الخلفية بنجاح لـ " + replacedCount + (replacedCount === 1 ? " صورة" : " صور") + " بدون رسم حدود!" + engTag,
-            "success"
+            "تم مسح الخلفية بنجاح لـ " + replacedCount + (replacedCount === 1 ? " صورة" : " صور") + " بدون رسم حدود!" + engTag + fbWarn,
+            lastEngine === "grabcut" ? "error" : "success"
           );
         });
       }).finally(function () {
@@ -1241,6 +1325,7 @@
         var exportsList = batchExp.exports;
         var drawEntries = [];
         var cutoutTasks = [];
+        var usedGrabcutFallback = false;
         var chain = Promise.resolve();
 
         exportsList.forEach(function (exp, step) {
@@ -1279,6 +1364,9 @@
               pyCfg.save_cutout_path = path.join(itemJobDir, "cutout.png");
             }
             return runPythonEngine(itemJobDir, pyCfg).then(function (pyRes) {
+              if (pyRes.data && pyRes.data.bg_engine === "grabcut") {
+                usedGrabcutFallback = true;
+              }
               drawEntries.push({
                 jsonPath: pyRes.outPath,
                 bounds: exp.bounds
@@ -1349,29 +1437,32 @@
           var vecNote = (deleteBg && skippedCount > 0 && replacedCount === 0)
             ? " (ملاحظة: لم تُحذف الخلفية لأن العنصر فيكتور)"
             : "";
+          var aiWarn = usedGrabcutFallback
+            ? " — ⚠ تنبيه: تعذر تشغيل نموذج AI واستُخدم العزل الاحتياطي"
+            : "";
           var stickerNote = exportsList.length > 1 ? (" لـ " + stickerSuccess + " ستيكر") : "";
           if (totalDrawn === 0) {
-            setStatus("لم يتم العثور على حدود قابلة للرسم — تأكد من تحديد الصورة أو جرّب تعديل خيار عزل الخلفية.", "error");
+            setStatus("لم يتم العثور على حدود قابلة للرسم — تأكد من تحديد الصورة أو جرّب تعديل خيار عزل الخلفية." + aiWarn, "error");
           } else if (fillBlack) {
             var blackBase = (replacedCount > 0 ? "تم حذف الخلفية ورسم " : "تم رسم ") +
               "قالب قص أسود مصمت" + stickerNote + " (" + totalDrawn + " مسار) في لير " + layerName;
             if (usedFallback) {
-              setStatus(blackBase + " (ملاحظة: أنت في وضع العزل — اضغط Esc للخروج)" + vecNote, "success");
+              setStatus(blackBase + " (ملاحظة: أنت في وضع العزل — اضغط Esc للخروج)" + vecNote + aiWarn, usedGrabcutFallback ? "error" : "success");
             } else if (!deleteBg) {
-              setStatus(blackBase + " — محددة وجاهزة للرصّ" + vecNote, "success");
+              setStatus(blackBase + " — محددة وجاهزة للرصّ" + vecNote + aiWarn, usedGrabcutFallback ? "error" : "success");
             } else {
-              setStatus(blackBase + vecNote, "success");
+              setStatus(blackBase + vecNote + aiWarn, usedGrabcutFallback ? "error" : "success");
             }
           } else if (usedFallback) {
             setStatus(
               (replacedCount > 0 ? "تم حذف الخلفية ورسم " : "تم رسم ") +
-              totalDrawn + " مسار" + stickerNote + " داخل مجموعة " + layerName + " (ملاحظة: أنت في وضع العزل — اضغط Esc للخروج)" + vecNote,
-              "success"
+              totalDrawn + " مسار" + stickerNote + " داخل مجموعة " + layerName + " (ملاحظة: أنت في وضع العزل — اضغط Esc للخروج)" + vecNote + aiWarn,
+              usedGrabcutFallback ? "error" : "success"
             );
           } else if (replacedCount > 0) {
-            setStatus("تم حذف الخلفية ورسم " + totalDrawn + " مسار قص" + stickerNote + " في لير " + layerName, "success");
+            setStatus("تم حذف الخلفية ورسم " + totalDrawn + " مسار قص" + stickerNote + " في لير " + layerName + aiWarn, usedGrabcutFallback ? "error" : "success");
           } else {
-            setStatus("تم رسم " + totalDrawn + " مسار قص" + stickerNote + " في لير " + layerName + vecNote, "success");
+            setStatus("تم رسم " + totalDrawn + " مسار قص" + stickerNote + " في لير " + layerName + vecNote + aiWarn, usedGrabcutFallback ? "error" : "success");
           }
         });
       }).finally(function () {
@@ -1460,6 +1551,7 @@
           if (!pyRes.data.count) {
             throw new Error("لم يتم العثور على أشكال منفصلة داخل الصورة.");
           }
+          var usedGrabcut = (pyRes.data.bg_engine === "grabcut");
           setStatus("جاري توزيع " + pyRes.data.count + " شكل في إليستريتور...", "loading");
           return callHost("applySplitRasterResults", {
             jsonPath: pyRes.outPath,
@@ -1471,12 +1563,13 @@
             marginCm: marginCm,
             fitToPage: fitToPage,
             hideOriginal: hideOriginal
+          }).then(function (applyRes) {
+            if (!applyRes || !applyRes.ok) {
+              throw new Error((applyRes && applyRes.error) || "فشل إنشاء الصفحات/الليرات.");
+            }
+            var warn = usedGrabcut ? " — ⚠ تنبيه: تعذر تشغيل نموذج AI واستُخدم العزل الاحتياطي" : "";
+            setStatus("تم فصل وتوزيع " + applyRes.shapeCount + " شكل بنجاح!" + warn, usedGrabcut ? "error" : "success");
           });
-        }).then(function (applyRes) {
-          if (!applyRes || !applyRes.ok) {
-            throw new Error((applyRes && applyRes.error) || "فشل إنشاء الصفحات/الليرات.");
-          }
-          setStatus("تم فصل وتوزيع " + applyRes.shapeCount + " شكل بنجاح!", "success");
         });
       }).finally(function () {
         cleanupDir(jobDir);

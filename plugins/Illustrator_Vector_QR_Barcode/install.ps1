@@ -5,14 +5,14 @@ $TargetDir = Join-Path $env:APPDATA "Adobe\CEP\extensions\com.printshop.qrbarcod
 
 Write-Host "=== Installing Vector QR & Barcode for Adobe Illustrator ===" -ForegroundColor Cyan
 
-foreach ($ver in 9..13) {
+foreach ($ver in 9..17) {
     $regPath = "HKCU:\Software\Adobe\CSXS.$ver"
     if (-not (Test-Path $regPath)) {
         New-Item -Path $regPath -Force | Out-Null
     }
     Set-ItemProperty -Path $regPath -Name "PlayerDebugMode" -Value "1" -Type String
 }
-Write-Host "[OK] Enabled PlayerDebugMode in CSXS.9 - CSXS.13" -ForegroundColor Green
+Write-Host "[OK] Enabled PlayerDebugMode in CSXS.9 - CSXS.17" -ForegroundColor Green
 
 if (Test-Path $TargetDir) {
     Remove-Item -Path $TargetDir -Recurse -Force

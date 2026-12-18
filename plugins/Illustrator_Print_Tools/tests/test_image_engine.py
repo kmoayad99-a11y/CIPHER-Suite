@@ -754,7 +754,10 @@ class TestImageEngine(unittest.TestCase):
                 })
                 self.assertEqual(rc_p, 0)
                 self.assertTrue(res_p["ok"])
-                self.assertIn("birefnet-general-lite", res_p.get("bg_engine", ""))
+                eng_p = res_p.get("bg_engine", "")
+                self.assertIn("birefnet", eng_p)
+                if mode_name == "ai_hd":
+                    self.assertIn("bria-rmbg", eng_p)
                 with Image.open(cut_p) as im_c:
                     arr = np.array(im_c)
                     ch, cw = arr.shape[:2]
@@ -1857,6 +1860,65 @@ class TestImageEngine(unittest.TestCase):
                 self.assertEqual(rc_auto, 0)
                 outers_auto = [p for p in res_auto["paths"] if not p["isHole"]]
                 self.assertEqual(len(outers_auto), 1, f"Auto-recovery on sideways GTA must produce 1 contour, got {len(outers_auto)}")
+
+    def test_1s_worker_fast_ready_and_halo_rejected_from_contour(self):
+        """Persistent worker signals ready immediately with quiet stderr, and CutContour excludes faint shadow halos."""
+        import time
+        sys.path.insert(0, os.path.join(ROOT_DIR, "python"))
+        import image_engine as ie
+
+        # 1. Faint shadow halo (alpha=60) must NOT bulge fg_mask while solid core + pinholes stay clean
+        orig = np.full((120, 120, 4), [40, 80, 160, 255], dtype=np.uint8)
+        raw_a = np.zeros((120, 120), dtype=np.uint8)
+        raw_a[20:100, 20:100] = 60   # faint background shadow halo (~24% opacity)
+        raw_a[40:80, 40:80] = 250     # crisp solid subject core
+        raw_a[58:60, 58:60] = 0       # 4px interior pinhole
+        fg_mask, clean_a, _ = ie._decontaminate_and_clean_cutout(orig, raw_a)
+        self.assertEqual(int(fg_mask[25, 25]), 0, "Faint shadow halo must not expand CutContour mask")
+        self.assertEqual(int(fg_mask[59, 59]), 255, "Tiny interior pinhole should be filled in CutContour core")
+        self.assertEqual(int(fg_mask[50, 50]), 255)
+        self.assertEqual(int(clean_a[25, 25]), 0, "Distant faint halo should be stripped from cutout alpha")
+
+        # 2. Persistent --worker emits ready immediately (<5s) without blocking on model preload
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(
+            [sys.executable, "-u", ENGINE_PATH, "--worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        try:
+            ready_line = proc.stdout.readline()
+            dt = time.perf_counter() - t0
+            self.assertLess(dt, 5.0, f"Worker took too long to emit ready: {dt:.2f}s")
+            self.assertTrue(json.loads(ready_line).get("ready"))
+
+            # Run a fast white-bg contour job through the live worker
+            dot_img = Image.new("RGB", (200, 200), (255, 255, 255))
+            ImageDraw.Draw(dot_img).ellipse([50, 50, 150, 150], fill=(220, 40, 40))
+            dot_p = os.path.join(self.tmp_dir, "worker_dot.png")
+            dot_img.save(dot_p, "PNG")
+            out_p = os.path.join(self.tmp_dir, "worker_out.json")
+            proc.stdin.write(json.dumps({
+                "id": "w1",
+                "out_path": out_p,
+                "config": {"mode": "contour", "image_path": dot_p, "px_per_pt": 1.0, "offset_mm": 1.0, "bg_mode": "white"},
+            }) + "\n")
+            proc.stdin.flush()
+            resp = json.loads(proc.stdout.readline())
+            self.assertEqual(resp["id"], "w1")
+            self.assertTrue(resp["result"]["ok"])
+            self.assertEqual(resp["result"]["count"], 1)
+            proc.stdin.write("__EXIT__\n")
+            proc.stdin.flush()
+            _, err_txt = proc.communicate(timeout=15)
+            self.assertLess(len(err_txt), 4096, f"Unexpected stderr bloat ({len(err_txt)} bytes): {err_txt[:300]}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
 
 
 if __name__ == "__main__":

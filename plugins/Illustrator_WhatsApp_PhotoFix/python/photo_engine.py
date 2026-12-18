@@ -18,6 +18,7 @@ import json
 import math
 import os
 import sys
+import threading
 import urllib.request
 
 import cv2
@@ -27,6 +28,7 @@ from skimage import measure
 
 _MODEL_DIR = os.path.join(os.path.expanduser("~"), ".printshop_models")
 _SR_SESSIONS = {}
+_SESSION_LOCK = threading.Lock()
 _KEEP_SESSIONS_WARM = False
 
 _SR_MODELS = {
@@ -88,10 +90,11 @@ _FFHQ_5PT_512 = np.array(
 
 def _release_all_sessions():
     """Free cached ONNX Runtime sessions unless running in persistent warm worker mode."""
-    if _KEEP_SESSIONS_WARM:
-        return
-    _SR_SESSIONS.clear()
-    gc.collect()
+    with _SESSION_LOCK:
+        if _KEEP_SESSIONS_WARM:
+            return
+        _SR_SESSIONS.clear()
+        gc.collect()
 
 
 def _ensure_model_file(model_key):
@@ -136,36 +139,55 @@ def _tile_worker_config(model_key):
 
 
 def _get_sr_session(model_key):
-    """Load and cache an ONNX Runtime session on CPU tuned for maximum throughput."""
-    if model_key in _SR_SESSIONS:
-        return _SR_SESSIONS[model_key]
+    """Load and cache an ONNX Runtime session on CPU with corrupt-cache recovery."""
+    with _SESSION_LOCK:
+        if model_key in _SR_SESSIONS:
+            return _SR_SESSIONS[model_key]
 
-    spec = _SR_MODELS.get(model_key)
-    if not spec:
-        return None, None, 1
+        spec = _SR_MODELS.get(model_key)
+        if not spec:
+            return None, None, 1
 
-    try:
-        import onnxruntime as ort
-    except Exception:
-        return None, None, 1
+        try:
+            import onnxruntime as ort
+            # Silence C++ ONNX Runtime stderr warnings globally (NAFNet emits >100KB of warnings otherwise)
+            ort.set_default_logger_severity(3)
+        except Exception:
+            return None, None, 1
 
-    fpath = _ensure_model_file(model_key)
-    if not fpath:
-        return None, None, 1
+        fpath = _ensure_model_file(model_key)
+        if not fpath:
+            return None, None, 1
 
-    try:
-        _, intra_threads = _tile_worker_config(model_key)
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = intra_threads
-        so.inter_op_num_threads = 1
-        so.log_severity_level = 3
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        sess = ort.InferenceSession(fpath, sess_options=so, providers=["CPUExecutionProvider"])
+        def _open_sess(model_path):
+            _, intra_threads = _tile_worker_config(model_key)
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = intra_threads
+            so.inter_op_num_threads = 1
+            so.log_severity_level = 3
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            return ort.InferenceSession(model_path, sess_options=so, providers=["CPUExecutionProvider"])
+
+        try:
+            sess = _open_sess(fpath)
+        except Exception:
+            # Recover automatically from a truncated or corrupted cached ONNX file
+            try:
+                if os.path.isfile(fpath):
+                    os.remove(fpath)
+            except Exception:
+                pass
+            fpath = _ensure_model_file(model_key)
+            if not fpath:
+                return None, None, 1
+            try:
+                sess = _open_sess(fpath)
+            except Exception:
+                return None, None, 1
+
         res = (sess, spec["filename"], int(spec["scale"]))
         _SR_SESSIONS[model_key] = res
         return res
-    except Exception:
-        return None, None, 1
 
 
 def _run_onnx_sr_tiled(rgb_u8, sess, model_scale, tile_size=320, overlap=24, max_workers=1):
@@ -324,7 +346,7 @@ def _safe_reflect_pad(arr, pad_top, pad_bot, pad_left, pad_right):
 
 
 def _estimate_interior_laplacian(rgb_u8):
-    """Measure interior focus sharpness while ignoring sharp outer white/transparent cutout rims."""
+    """Measure interior optical focus sharpness while suppressing JPEG ringing and white borders."""
     h, w = rgb_u8.shape[:2]
     if h < 16 or w < 16:
         return 0.0
@@ -333,8 +355,10 @@ def _estimate_interior_laplacian(rgb_u8):
     sub = rgb_u8[y0:y1, x0:x1]
     if sub.size == 0:
         return 0.0
-    gray = cv2.cvtColor(sub, cv2.COLOR_RGB2GRAY)
-    lap = cv2.Laplacian(gray, cv2.CV_64F)
+    gray = cv2.cvtColor(sub, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    # Light pre-smooth suppresses 1px JPEG ringing that otherwise inflates Laplacian variance on blurry photos
+    gray = cv2.GaussianBlur(gray, (0, 0), sigmaX=1.0, sigmaY=1.0)
+    lap = cv2.Laplacian(gray, cv2.CV_32F)
     non_white = (sub.min(axis=2) < 244)
     if int(np.count_nonzero(non_white)) >= 64:
         return float(np.var(lap[non_white]))
@@ -649,10 +673,8 @@ def run_enhance_mode(cfg):
     skip_heavy_ai = is_flat or (upscale <= 1 and dejpeg <= 0.0 and sharpen <= 0.0)
 
     # 2. Stage 1 — Adaptive Blind AI Motion & Out-of-Focus Deblurring (NAFNet)
-    # Run NAFNet automatically when photo actually has blur (lap_int < 135) or high sharpen (>= 7);
-    # on already-focused WhatsApp photos, 4xNomos8k_span_otf_strong removes JPEG softness 10x faster!
     used_deblur = False
-    needs_deblur = (sharpen >= 2.0) and (lap_int < 135.0 or sharpen >= 7.0)
+    needs_deblur = (sharpen >= 2.0) and (lap_int < 55.0 or sharpen >= 7.0)
     if needs_deblur and not skip_heavy_ai:
         sess_naf, _, _ = _get_sr_session("deblur_nafnet")
         if sess_naf is not None:
@@ -1197,17 +1219,26 @@ def _dispatch_cfg(cfg):
 
 
 def _run_persistent_worker():
-    """Keep ONNX sessions warm in RAM and process JSON job lines over stdin/stdout with zero cold-load latency."""
+    """Keep ONNX sessions warm in RAM and process JSON job lines over stdin/stdout without startup blocking."""
     global _KEEP_SESSIONS_WARM
     _KEEP_SESSIONS_WARM = True
-    # Pre-warm the fast SR models immediately at worker startup (~0.08s total!)
-    for k in ("4x_photo", "2x_photo", "4x_graphic"):
-        try:
-            _get_sr_session(k)
-        except Exception:
-            pass
+    try:
+        import onnxruntime as ort
+        ort.set_default_logger_severity(3)
+    except Exception:
+        pass
+
     sys.stdout.write(json.dumps({"ready": True}, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+    def _bg_warm():
+        for k in ("4x_photo", "2x_photo", "4x_graphic"):
+            try:
+                _get_sr_session(k)
+            except Exception:
+                pass
+
+    threading.Thread(target=_bg_warm, daemon=True).start()
 
     for raw_line in sys.stdin:
         line = raw_line.strip()
