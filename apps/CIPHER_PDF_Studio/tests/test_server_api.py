@@ -340,6 +340,7 @@ class TestServerApi(unittest.TestCase):
             threading.Thread(target=srv1.serve_forever, daemon=True).start()
             try:
                 srv1.has_client_ping = True
+                srv1.last_heartbeat = srv1.last_heartbeat - 300.0
                 with open(inst_path, "w", encoding="utf-8") as f:
                     json.dump({"port": p1, "pid": 999999}, f)
 
@@ -405,8 +406,9 @@ class TestServerApi(unittest.TestCase):
         finally:
             store.shutdown()
 
-        # 2. _run_native_dialog must never spawn subprocess when frozen
+        # 2. _run_native_dialog must never spawn subprocess when frozen (even if Win32 dialog fails)
         with (
+            mock.patch.object(srv_mod, "_win32_file_dialog", side_effect=RuntimeError("mock_win32_unavailable")),
             mock.patch.object(srv_mod.sys, "frozen", True, create=True),
             mock.patch.object(srv_mod.subprocess, "run") as m_sub,
         ):
@@ -543,6 +545,100 @@ class TestServerApi(unittest.TestCase):
 
         self.req_json("DELETE", f"/api/docs/{other_id}")
         self.req_json("DELETE", f"/api/docs/{orig_id}")
+
+    def test_stable_page_keys_preserve_preview_cache_across_mutations(self):
+        from PIL import Image
+        import pymupdf
+
+        pdf_6 = make_sample_pdf([(14.0 * PT_PER_CM, 20.0 * PT_PER_CM)] * 6, labels=[f"PK_{i}" for i in range(1, 7)])
+        _, up = self.req_json(
+            "POST",
+            "/api/docs/upload",
+            raw_bytes=pdf_6,
+            headers={"X-Filename": "keys_test.pdf"},
+        )
+        did = up["doc"]["doc_id"]
+        keys0 = [p["key"] for p in up["doc"]["pages"]]
+        self.assertEqual(len(keys0), 6)
+        self.assertEqual(len(set(keys0)), 6)
+
+        # Fetch keyed thumb & page and verify immutable Cache-Control
+        req = Request(f"{self.base}/api/docs/{did}/thumb/{keys0[2]}.jpg", method="GET")
+        with urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("immutable", resp.headers.get("Cache-Control", ""))
+            self.assertTrue(resp.read().startswith(b"\xff\xd8"))
+
+        # Warm all 6 thumbs in server cache
+        for k in keys0:
+            st, ct, b = self.req_bytes("GET", f"/api/docs/{did}/thumb/{k}.jpg")
+            self.assertEqual(st, 200)
+            self.assertEqual(ct, "image/jpeg")
+            self.assertTrue(b.startswith(b"\xff\xd8"))
+
+        store = self.server.store
+        # 1. Insert image after page 2 -> existing 6 keys preserved, only 1 new key at index 2!
+        img_buf = io.BytesIO()
+        Image.new("RGB", (300, 400), (40, 120, 200)).save(img_buf, format="JPEG", quality=85)
+        _, ins_r = self.req_json(
+            "POST",
+            f"/api/docs/{did}/ops/insert-image?where=after_current&current_page=2&match_page_size=1",
+            raw_bytes=img_buf.getvalue(),
+            headers={"X-Filename": "photo.jpg"},
+        )
+        keys_ins = [p["key"] for p in ins_r["updated_doc"]["pages"]]
+        self.assertEqual(len(keys_ins), 7)
+        self.assertEqual(keys_ins[:2], keys0[:2])
+        self.assertEqual(keys_ins[3:], keys0[2:])
+        self.assertNotIn(keys_ins[2], keys0)
+        # All 6 original thumbs must STILL be cached in RAM (0 evictions!)
+        for k in keys0:
+            self.assertIn((did, k, "th_1.00_jpg"), store._png_cache)
+
+        # 2. Insert image with where=end must append at the very end (page 8)
+        _, ins_end = self.req_json(
+            "POST",
+            f"/api/docs/{did}/ops/insert-image?where=end&current_page=1&match_page_size=1",
+            raw_bytes=img_buf.getvalue(),
+            headers={"X-Filename": "end_photo.jpg"},
+        )
+        keys_end = [p["key"] for p in ins_end["updated_doc"]["pages"]]
+        self.assertEqual(len(keys_end), 8)
+        self.assertEqual(keys_end[:7], keys_ins)
+
+        # 3. Reorder (move page 5 to position 1) -> exact same keys, just reordered, 0 cache misses!
+        new_ord = [5, 1, 2, 3, 4, 6, 7, 8]
+        _, reo = self.req_json("POST", f"/api/docs/{did}/ops/page-tools", {"action": "reorder", "order": new_ord})
+        keys_reo = [p["key"] for p in reo["updated_doc"]["pages"]]
+        self.assertEqual(keys_reo, [keys_end[i - 1] for i in new_ord])
+        for k in keys0:
+            self.assertIn((did, k, "th_1.00_jpg"), store._png_cache)
+
+        # 4. Delete page 2 -> remaining 7 keys untouched!
+        _, del_r = self.req_json("POST", f"/api/docs/{did}/ops/page-tools", {"action": "delete", "scope": "current", "current_page": 2})
+        keys_del = [p["key"] for p in del_r["updated_doc"]["pages"]]
+        self.assertEqual(keys_del, [keys_reo[0]] + keys_reo[2:])
+
+        # 5. Rotate ONLY page 1 -> ONLY page 1 gets a new key; pages 2..7 keep exact keys!
+        _, rot_r = self.req_json("POST", f"/api/docs/{did}/ops/page-tools", {"action": "rotate", "scope": "current", "current_page": 1, "angle": "90"})
+        keys_rot = [p["key"] for p in rot_r["updated_doc"]["pages"]]
+        self.assertNotEqual(keys_rot[0], keys_del[0])
+        self.assertEqual(keys_rot[1:], keys_del[1:])
+
+        # 6. Copy page 1 to position 2 -> unique new key with O(1) copied cache bytes!
+        self.req_bytes("GET", f"/api/docs/{did}/thumb/{keys_rot[0]}.jpg")
+        _, cp_r = self.req_json("POST", f"/api/docs/{did}/ops/page-tools", {"action": "copy_to", "src_page": 1, "insert_index": 1})
+        keys_cp = [p["key"] for p in cp_r["updated_doc"]["pages"]]
+        self.assertEqual(len(keys_cp), len(set(keys_cp)))
+        self.assertEqual(keys_cp[0], keys_rot[0])
+        self.assertNotEqual(keys_cp[1], keys_rot[0])
+        self.assertIn((did, keys_cp[1], "th_1.00_jpg"), store._png_cache)
+
+        # 7. Undo restores exact prior page_keys!
+        _, u_r = self.req_json("POST", f"/api/docs/{did}/undo", {})
+        self.assertEqual([p["key"] for p in u_r["doc"]["pages"]], keys_rot)
+
+        self.req_json("DELETE", f"/api/docs/{did}")
 
 
 if __name__ == "__main__":

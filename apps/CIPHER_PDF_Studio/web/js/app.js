@@ -52,16 +52,65 @@
     }
   }
 
-  function createLazyThumbMap(docId, rev) {
-    var cache = {};
-    return new Proxy(cache, {
+  var thumbImgByUrl = new Map();
+  var THUMB_IMG_CACHE_MAX = 240;
+
+  function pageKeyFor(doc, pno) {
+    var pg = doc && doc.pages && doc.pages[pno - 1];
+    return (pg && pg.key) ? String(pg.key) : ("r" + (doc ? doc.revision : 0) + "_p" + pno);
+  }
+
+  function thumbUrlFor(doc, pno) {
+    var pg = doc && doc.pages && doc.pages[pno - 1];
+    if (pg && pg.key) {
+      return "/api/docs/" + doc.doc_id + "/thumb/" + encodeURIComponent(pg.key) + ".jpg";
+    }
+    return "/api/docs/" + doc.doc_id + "/thumb/" + pno + ".jpg?rev=" + doc.revision;
+  }
+
+  function pageUrlFor(doc, pno, renderScale) {
+    var pg = doc && doc.pages && doc.pages[pno - 1];
+    if (pg && pg.key) {
+      return "/api/docs/" + doc.doc_id + "/page/" + encodeURIComponent(pg.key) + ".jpg?scale=" + renderScale.toFixed(2);
+    }
+    return "/api/docs/" + doc.doc_id + "/page/" + pno + ".jpg?scale=" + renderScale.toFixed(2) + "&rev=" + doc.revision;
+  }
+
+  function calcThumbBoxSize(pg) {
+    var pw = Math.max(1, Number(pg && pg.width_pt) || 595);
+    var ph = Math.max(1, Number(pg && pg.height_pt) || 842);
+    var sc = Math.min(148 / pw, 150 / ph);
+    return {
+      w: Math.max(36, Math.round(pw * sc)),
+      h: Math.max(36, Math.round(ph * sc))
+    };
+  }
+
+  function getOrLoadThumbImage(url) {
+    var existing = thumbImgByUrl.get(url);
+    if (existing) {
+      thumbImgByUrl.delete(url);
+      thumbImgByUrl.set(url, existing);
+      return existing;
+    }
+    var img = new Image();
+    img.decoding = "async";
+    img.src = url;
+    thumbImgByUrl.set(url, img);
+    while (thumbImgByUrl.size > THUMB_IMG_CACHE_MAX) {
+      var oldest = thumbImgByUrl.keys().next().value;
+      thumbImgByUrl.delete(oldest);
+    }
+    return img;
+  }
+
+  function createLazyThumbMap(doc) {
+    var byPno = {};
+    return new Proxy(byPno, {
       get: function (target, prop) {
         if (typeof prop === "string" && /^\d+$/.test(prop)) {
           if (!target[prop]) {
-            var img = new Image();
-            img.decoding = "async";
-            img.src = "/api/docs/" + docId + "/thumb/" + prop + ".jpg?rev=" + rev;
-            target[prop] = img;
+            target[prop] = getOrLoadThumbImage(thumbUrlFor(doc, parseInt(prop, 10)));
           }
           return target[prop];
         }
@@ -72,6 +121,17 @@
 
   var pageImgCache = new Map();
   var PAGE_IMG_CACHE_MAX = 48;
+
+  function evictClientCachesForDoc(docId) {
+    if (!docId) return;
+    var prefix = "/api/docs/" + docId + "/";
+    pageImgCache.forEach(function (_v, k) {
+      if (k.indexOf(prefix) === 0) pageImgCache.delete(k);
+    });
+    thumbImgByUrl.forEach(function (_v, k) {
+      if (k.indexOf(prefix) === 0) thumbImgByUrl.delete(k);
+    });
+  }
 
   function calcRenderScale(zoomVal) {
     return Math.round(Math.min(3.5, Math.max(0.6, zoomVal * 1.45)) * 20) / 20;
@@ -102,18 +162,17 @@
   function prefetchAdjacentPages(doc, renderScale) {
     if (!doc || !doc.doc_id || doc.page_count < 2 || state.viewMode === "scroll") return;
     var targets = [];
-    [state.currentPage + 1, state.currentPage + 2, state.currentPage + 3, state.currentPage - 1].forEach(function (tp) {
+    [state.currentPage + 1, state.currentPage + 2, state.currentPage - 1].forEach(function (tp) {
       if (tp >= 1 && tp <= doc.page_count && targets.indexOf(tp) < 0) targets.push(tp);
     });
     if (targets.length === 0) return;
     var expectedId = doc.doc_id;
     var expectedRev = doc.revision;
+    var urls = targets.map(function (tp) { return pageUrlFor(doc, tp, renderScale); });
     var raf = global.requestAnimationFrame || function (cb) { return setTimeout(cb, 0); };
     raf(function () {
       if (state.activeDocId !== expectedId || !state.activeDocInfo || state.activeDocInfo.revision !== expectedRev) return;
-      targets.forEach(function (tp) {
-        warmPageUrl("/api/docs/" + expectedId + "/page/" + tp + ".jpg?scale=" + renderScale.toFixed(2) + "&rev=" + expectedRev);
-      });
+      urls.forEach(function (u) { warmPageUrl(u); });
     });
   }
 
@@ -264,12 +323,75 @@
     return '<svg class="page-overlay-svg" xmlns="http://www.w3.org/2000/svg">' + parts.join("") + "</svg>";
   }
 
+  var scrollPageObserver = null;
+  var scrollRenderedDocId = null;
+
+  function disconnectScrollObserver() {
+    if (scrollPageObserver) {
+      scrollPageObserver.disconnect();
+      scrollPageObserver = null;
+    }
+  }
+
+  function ensureScrollPageObserver(stage) {
+    if (scrollPageObserver) return scrollPageObserver;
+    if (typeof IntersectionObserver !== "function") return null;
+    scrollPageObserver = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        var ent = entries[i];
+        if (!ent.isIntersecting) continue;
+        var img = ent.target.querySelector("img[data-src]");
+        if (!img) continue;
+        var u = img.getAttribute("data-src");
+        if (u && img.getAttribute("src") !== u) {
+          img.src = u;
+        }
+      }
+    }, { root: stage, rootMargin: "550px 0px", threshold: 0 });
+    return scrollPageObserver;
+  }
+
+  function buildPageSheetEl(doc, pgInfo, dispW, dispH, src, sBoxes, deferLoad) {
+    var pno = pgInfo.page;
+    var pkey = pageKeyFor(doc, pno);
+    var div = document.createElement("div");
+    div.className = "page-sheet";
+    div.setAttribute("data-pno", String(pno));
+    div.setAttribute("data-page-key", pkey);
+    div.style.width = dispW + "px";
+    div.style.height = dispH + "px";
+
+    var img = document.createElement("img");
+    img.draggable = false;
+    img.decoding = "async";
+    img.style.width = dispW + "px";
+    img.style.height = dispH + "px";
+    img.alt = "صفحة " + pno;
+    if (deferLoad && typeof IntersectionObserver === "function") {
+      img.setAttribute("data-src", src);
+    } else {
+      img.fetchPriority = "high";
+      img.src = src;
+    }
+
+    var badge = document.createElement("div");
+    badge.className = "page-badge";
+    badge.textContent = "ص " + pno + " • " + fmtSize(pgInfo.width_pt) + " × " + fmtSize(pgInfo.height_pt);
+
+    div.appendChild(img);
+    div.insertAdjacentHTML("beforeend", buildPageBoxOverlaySvg(pgInfo, sBoxes));
+    div.appendChild(badge);
+    return div;
+  }
+
   function renderMainViewport() {
     clearTimeout(stageZoomResTimer);
     stageZoomResTimer = null;
     var doc = state.activeDocInfo;
     var stage = $("pdf-stage");
     if (!doc) {
+      disconnectScrollObserver();
+      scrollRenderedDocId = null;
       stage.innerHTML = "";
       return;
     }
@@ -280,10 +402,14 @@
       for (var i = 1; i <= doc.page_count; i++) pageIndices.push(i);
       stage.classList.remove("facing-row");
     } else if (state.viewMode === "facing") {
+      disconnectScrollObserver();
+      scrollRenderedDocId = null;
       pageIndices.push(state.currentPage);
       if (state.currentPage + 1 <= doc.page_count) pageIndices.push(state.currentPage + 1);
       stage.classList.add("facing-row");
     } else {
+      disconnectScrollObserver();
+      scrollRenderedDocId = null;
       pageIndices.push(state.currentPage);
       stage.classList.remove("facing-row");
     }
@@ -296,30 +422,36 @@
         var spg = doc.pages[spno - 1];
         var sDispW = Math.max(120, Math.round(spg.width_pt * state.zoom * 1.15));
         var sDispH = Math.max(120, Math.round(spg.height_pt * state.zoom * 1.15));
-        var sSrc = "/api/docs/" + doc.doc_id + "/page/" + spno + ".jpg?scale=" + renderScale.toFixed(2) + "&rev=" + doc.revision;
-        var sThumb = "/api/docs/" + doc.doc_id + "/thumb/" + spno + ".jpg?rev=" + doc.revision;
+        var sSrc = pageUrlFor(doc, spno, renderScale);
+        var sThumb = thumbUrlFor(doc, spno);
         var sMatches = [];
         if (state.searchHits && state.searchHits.matches) {
           var sFound = state.searchHits.matches.find(function (m) { return m.page === spno; });
           if (sFound) sMatches = sFound.boxes;
         }
         existingSheet.setAttribute("data-pno", String(spno));
+        existingSheet.setAttribute("data-page-key", pageKeyFor(doc, spno));
         existingSheet.style.width = sDispW + "px";
         existingSheet.style.height = sDispH + "px";
+        var existingImg = existingSheet.querySelector("img");
+        var alreadySame = existingImg && existingImg.getAttribute("src") === sSrc;
         var cachedPre = pageImgCache.get(sSrc);
-        if (cachedPre && cachedPre.complete && cachedPre.naturalWidth > 0) {
+        if (alreadySame || (cachedPre && cachedPre.complete && cachedPre.naturalWidth > 0)) {
           existingSheet.style.backgroundImage = "";
         } else {
           existingSheet.style.backgroundImage = 'url("' + sThumb + '")';
           existingSheet.style.backgroundSize = "100% 100%";
           existingSheet.style.backgroundRepeat = "no-repeat";
         }
-        var existingImg = existingSheet.querySelector("img");
         if (existingImg) {
           existingImg.style.width = sDispW + "px";
           existingImg.style.height = sDispH + "px";
           existingImg.alt = "صفحة " + spno;
-          if (existingImg.getAttribute("src") !== sSrc) {
+          existingImg.fetchPriority = "high";
+          if (!alreadySame) {
+            existingImg.onload = function () {
+              if (existingSheet.isConnected) existingSheet.style.backgroundImage = "";
+            };
             existingImg.src = sSrc;
           }
           warmPageUrl(sSrc);
@@ -337,33 +469,117 @@
       }
     }
 
-    var html = [];
+    if (state.viewMode === "scroll") {
+      var canReuseScroll = (scrollRenderedDocId === doc.doc_id) && Boolean(stage.querySelector(".page-sheet[data-page-key]"));
+      var prevStageTop = canReuseScroll ? stage.scrollTop : 0;
+      var sObs = ensureScrollPageObserver(stage);
+      if (canReuseScroll) {
+        var byKey = {};
+        stage.querySelectorAll(".page-sheet[data-page-key]").forEach(function (el) {
+          byKey[el.getAttribute("data-page-key")] = el;
+        });
+        var keepSKeys = {};
+        var orderedSheets = [];
+        for (var sk = 0; sk < pageIndices.length; sk++) {
+          var kpno = pageIndices[sk];
+          var kpg = doc.pages[kpno - 1];
+          var kkey = pageKeyFor(doc, kpno);
+          var kDispW = Math.max(120, Math.round(kpg.width_pt * state.zoom * 1.15));
+          var kDispH = Math.max(120, Math.round(kpg.height_pt * state.zoom * 1.15));
+          var kSrc = pageUrlFor(doc, kpno, renderScale);
+          var kBoxes = [];
+          if (state.searchHits && state.searchHits.matches) {
+            var kf = state.searchHits.matches.find(function (m) { return m.page === kpno; });
+            if (kf) kBoxes = kf.boxes;
+          }
+          keepSKeys[kkey] = true;
+          var sEl = byKey[kkey];
+          if (sEl) {
+            sEl.setAttribute("data-pno", String(kpno));
+            sEl.style.width = kDispW + "px";
+            sEl.style.height = kDispH + "px";
+            var sImg = sEl.querySelector("img");
+            if (sImg) {
+              sImg.style.width = kDispW + "px";
+              sImg.style.height = kDispH + "px";
+              sImg.alt = "صفحة " + kpno;
+              sImg.setAttribute("data-src", kSrc);
+              if (sImg.getAttribute("src") && sImg.getAttribute("src") !== kSrc) {
+                sImg.src = kSrc;
+              }
+            }
+            var svgEl = sEl.querySelector(".page-overlay-svg");
+            if (svgEl) svgEl.outerHTML = buildPageBoxOverlaySvg(kpg, kBoxes);
+            var bdg = sEl.querySelector(".page-badge");
+            if (bdg) bdg.textContent = "ص " + kpno + " • " + fmtSize(kpg.width_pt) + " × " + fmtSize(kpg.height_pt);
+          } else {
+            var deferNew = Math.abs(kpno - state.currentPage) > 1;
+            sEl = buildPageSheetEl(doc, kpg, kDispW, kDispH, kSrc, kBoxes, deferNew);
+            if (sObs) sObs.observe(sEl);
+          }
+          orderedSheets.push(sEl);
+        }
+        Object.keys(byKey).forEach(function (ok) {
+          if (!keepSKeys[ok]) {
+            if (sObs) sObs.unobserve(byKey[ok]);
+            byKey[ok].remove();
+          }
+        });
+        var sCur = stage.firstElementChild;
+        for (var si = 0; si < orderedSheets.length; si++) {
+          var wantS = orderedSheets[si];
+          if (wantS === sCur) {
+            sCur = sCur.nextElementSibling;
+          } else {
+            stage.insertBefore(wantS, sCur || null);
+          }
+        }
+        stage.scrollTop = prevStageTop;
+        return;
+      }
+
+      disconnectScrollObserver();
+      stage.innerHTML = "";
+      sObs = ensureScrollPageObserver(stage);
+      var sFrag = document.createDocumentFragment();
+      for (var m = 0; m < pageIndices.length; m++) {
+        var mpno = pageIndices[m];
+        var mpg = doc.pages[mpno - 1];
+        var mDispW = Math.max(120, Math.round(mpg.width_pt * state.zoom * 1.15));
+        var mDispH = Math.max(120, Math.round(mpg.height_pt * state.zoom * 1.15));
+        var mSrc = pageUrlFor(doc, mpno, renderScale);
+        var mBoxes = [];
+        if (state.searchHits && state.searchHits.matches) {
+          var mf = state.searchHits.matches.find(function (x) { return x.page === mpno; });
+          if (mf) mBoxes = mf.boxes;
+        }
+        var deferPage = Math.abs(mpno - state.currentPage) > 1;
+        var sheetEl = buildPageSheetEl(doc, mpg, mDispW, mDispH, mSrc, mBoxes, deferPage);
+        sFrag.appendChild(sheetEl);
+        if (sObs) sObs.observe(sheetEl);
+      }
+      stage.appendChild(sFrag);
+      scrollRenderedDocId = doc.doc_id;
+      return;
+    }
+
+    stage.innerHTML = "";
+    var frag = document.createDocumentFragment();
     for (var k = 0; k < pageIndices.length; k++) {
       var pno = pageIndices[k];
       var pgInfo = doc.pages[pno - 1];
       var dispW = Math.max(120, Math.round(pgInfo.width_pt * state.zoom * 1.15));
       var dispH = Math.max(120, Math.round(pgInfo.height_pt * state.zoom * 1.15));
-      var src = "/api/docs/" + doc.doc_id + "/page/" + pno + ".jpg?scale=" + renderScale.toFixed(2) + "&rev=" + doc.revision;
-      var lazyAttr = (state.viewMode === "scroll" && Math.abs(pno - state.currentPage) > 2) ? 'loading="lazy" ' : "";
+      var src = pageUrlFor(doc, pno, renderScale);
       var sBoxes = [];
       if (state.searchHits && state.searchHits.matches) {
         var found = state.searchHits.matches.find(function (m) { return m.page === pno; });
         if (found) sBoxes = found.boxes;
       }
-      html.push(
-        '<div class="page-sheet" data-pno="' + pno + '" style="width:' + dispW + 'px;height:' + dispH + 'px">' +
-          '<img src="' + src + '" draggable="false" ' + lazyAttr + 'decoding="async" style="width:' + dispW + 'px;height:' + dispH + 'px" alt="صفحة ' + pno + '" />' +
-          buildPageBoxOverlaySvg(pgInfo, sBoxes) +
-          '<div class="page-badge">ص ' + pno + " • " + fmtSize(pgInfo.width_pt) + " × " + fmtSize(pgInfo.height_pt) + "</div>" +
-        "</div>"
-      );
+      frag.appendChild(buildPageSheetEl(doc, pgInfo, dispW, dispH, src, sBoxes, false));
+      warmPageUrl(src);
     }
-    stage.innerHTML = html.join("");
-    if (state.viewMode !== "scroll") {
-      pageIndices.forEach(function (pno) {
-        warmPageUrl("/api/docs/" + doc.doc_id + "/page/" + pno + ".jpg?scale=" + renderScale.toFixed(2) + "&rev=" + doc.revision);
-      });
-    }
+    stage.appendChild(frag);
     prefetchAdjacentPages(doc, renderScale);
   }
 
@@ -429,15 +645,28 @@
     stageZoomResTimer = setTimeout(function () {
       stageZoomResTimer = null;
       if (state.activeDocId !== expectedDocId || !state.activeDocInfo) return;
+      var curDoc = state.activeDocInfo;
       var curStage = $("pdf-stage");
       if (!curStage) return;
       var renderScale = calcRenderScale(state.zoom);
+      var stageRect = curStage.getBoundingClientRect();
       curStage.querySelectorAll(".page-sheet[data-pno]").forEach(function (sheetEl) {
         var pno = parseInt(sheetEl.getAttribute("data-pno"), 10);
         var imgEl = sheetEl.querySelector("img");
         if (!imgEl || !pno) return;
-        var nextSrc = "/api/docs/" + expectedDocId + "/page/" + pno + ".jpg?scale=" + renderScale.toFixed(2) + "&rev=" + expectedRev;
+        var nextSrc = pageUrlFor(curDoc, pno, renderScale);
+        if (imgEl.hasAttribute("data-src")) {
+          imgEl.setAttribute("data-src", nextSrc);
+        }
         if (imgEl.getAttribute("src") === nextSrc) return;
+        // In continuous scroll mode, only re-render sheets near the visible viewport
+        if (state.viewMode === "scroll") {
+          var r = sheetEl.getBoundingClientRect();
+          if (r.bottom < stageRect.top - 550 || r.top > stageRect.bottom + 550) {
+            if (imgEl.getAttribute("src")) imgEl.removeAttribute("src");
+            return;
+          }
+        }
         var loader = new Image();
         loader.onload = function () {
           if (state.activeDocId === expectedDocId && imgEl.isConnected) {
@@ -869,11 +1098,115 @@
     }
   }
 
+  var thumbObserver = null;
+  var thumbRenderedDocId = null;
+  var thumbVisibleImgs = new Set();
+  var thumbLoadQueue = [];
+  var thumbInFlight = 0;
+  var THUMB_MAX_CONCURRENCY = 4;
+
+  function resetThumbLoader() {
+    if (thumbObserver) {
+      thumbObserver.disconnect();
+      thumbObserver = null;
+    }
+    thumbVisibleImgs.clear();
+    thumbLoadQueue = [];
+    thumbInFlight = 0;
+  }
+
+  function pumpThumbQueue() {
+    while (thumbInFlight < THUMB_MAX_CONCURRENCY && thumbLoadQueue.length > 0) {
+      var img = thumbLoadQueue.shift();
+      if (!img || !img.isConnected) continue;
+      var url = img.getAttribute("data-src");
+      if (!url || img.getAttribute("src") === url) continue;
+      if (!thumbVisibleImgs.has(img)) continue;
+      thumbInFlight += 1;
+      (function (el, targetUrl) {
+        var settled = false;
+        function done(ok) {
+          if (settled) return;
+          settled = true;
+          thumbInFlight = Math.max(0, thumbInFlight - 1);
+          if (ok) el.classList.add("loaded");
+          pumpThumbQueue();
+        }
+        el.addEventListener("load", function () { done(true); }, { once: true });
+        el.addEventListener("error", function () { done(false); }, { once: true });
+        el.src = targetUrl;
+        if (el.complete && el.naturalWidth > 0) {
+          done(true);
+        }
+      })(img, url);
+    }
+  }
+
+  function ensureThumbObserver(box) {
+    if (thumbObserver) return thumbObserver;
+    if (typeof IntersectionObserver !== "function") return null;
+    thumbObserver = new IntersectionObserver(function (entries) {
+      var queuedAny = false;
+      for (var i = 0; i < entries.length; i++) {
+        var ent = entries[i];
+        var img = ent.target.querySelector("img[data-src]");
+        if (!img) continue;
+        if (ent.isIntersecting) {
+          thumbVisibleImgs.add(img);
+          var url = img.getAttribute("data-src");
+          if (url && img.getAttribute("src") !== url) {
+            thumbLoadQueue.push(img);
+            queuedAny = true;
+          }
+        } else {
+          thumbVisibleImgs.delete(img);
+        }
+      }
+      if (queuedAny) pumpThumbQueue();
+    }, { root: box, rootMargin: "220px 0px", threshold: 0 });
+    return thumbObserver;
+  }
+
+  function buildThumbItemEl(doc, pg, isActive, isSelected) {
+    var pno = pg.page;
+    var pkey = pageKeyFor(doc, pno);
+    var src = thumbUrlFor(doc, pno);
+    var sz = calcThumbBoxSize(pg);
+
+    var div = document.createElement("div");
+    div.className = "thumb-item" + (isActive ? " active" : "") + (isSelected ? " selected" : "");
+    div.setAttribute("data-th-pno", String(pno));
+    div.setAttribute("data-page-key", pkey);
+    div.tabIndex = 0;
+
+    var img = document.createElement("img");
+    img.draggable = false;
+    img.decoding = "async";
+    img.alt = "مصغرة " + pno;
+    img.style.width = sz.w + "px";
+    img.style.height = sz.h + "px";
+    img.setAttribute("data-src", src);
+    if (typeof IntersectionObserver !== "function") {
+      img.src = src;
+      img.classList.add("loaded");
+    }
+
+    var cap = document.createElement("span");
+    cap.className = "thumb-cap";
+    cap.textContent = pno + " • " + fmtSize(pg.width_pt);
+
+    div.appendChild(img);
+    div.appendChild(cap);
+    return div;
+  }
+
   function renderThumbnails() {
     var doc = state.activeDocInfo;
     var box = $("thumbs-list");
     closeThumbContextMenu();
     if (!doc) {
+      resetThumbLoader();
+      thumbRenderedDocId = null;
       box.innerHTML = "";
       state.thumbImgs = {};
       return;
@@ -883,21 +1216,106 @@
     (state.selectedPages && state.selectedPages.length ? state.selectedPages : [state.currentPage]).forEach(function (p) {
       selSet[p] = true;
     });
-    box.innerHTML =
-      doc.pages.map(function (pg) {
+
+    var canReuse = (thumbRenderedDocId === doc.doc_id) && Boolean(box.querySelector(".thumb-item[data-page-key]"));
+    if (canReuse) {
+      var prevScrollTop = box.scrollTop;
+      var obs = ensureThumbObserver(box);
+      var existingByKey = {};
+      box.querySelectorAll(".thumb-item[data-page-key]").forEach(function (el) {
+        existingByKey[el.getAttribute("data-page-key")] = el;
+      });
+      var dropLine = $("thumb-drop-line");
+      if (!dropLine) {
+        dropLine = document.createElement("div");
+        dropLine.id = "thumb-drop-line";
+        dropLine.className = "thumb-drop-line hidden";
+      }
+
+      var keepKeys = {};
+      var orderedEls = [];
+      var reobserveUnloaded = [];
+      for (var i = 0; i < doc.pages.length; i++) {
+        var pg = doc.pages[i];
         var pno = pg.page;
-        var src = "/api/docs/" + doc.doc_id + "/thumb/" + pno + ".jpg?rev=" + doc.revision;
-        var act = pno === state.currentPage ? " active" : "";
-        var selCls = selSet[pno] ? " selected" : "";
-        return (
-          '<div class="thumb-item' + act + selCls + '" data-th-pno="' + pno + '" tabindex="0">' +
-            '<img src="' + src + '" draggable="false" loading="lazy" decoding="async" alt="مصغرة ' + pno + '" />' +
-            '<span class="thumb-cap">' + pno + " • " + fmtSize(pg.width_pt) + "</span>" +
-          "</div>"
-        );
-      }).join("") +
-      '<div id="thumb-drop-line" class="thumb-drop-line hidden"></div>';
-    state.thumbImgs = createLazyThumbMap(doc.doc_id, doc.revision);
+        var pkey = pageKeyFor(doc, pno);
+        keepKeys[pkey] = true;
+        var el = existingByKey[pkey];
+        if (el) {
+          el.setAttribute("data-th-pno", String(pno));
+          el.classList.toggle("active", pno === state.currentPage);
+          el.classList.toggle("selected", Boolean(selSet[pno]));
+          var cap = el.querySelector(".thumb-cap");
+          if (cap) cap.textContent = pno + " • " + fmtSize(pg.width_pt);
+          var im = el.querySelector("img");
+          if (im) {
+            im.alt = "مصغرة " + pno;
+            var sz = calcThumbBoxSize(pg);
+            if (im.style.width !== sz.w + "px") im.style.width = sz.w + "px";
+            if (im.style.height !== sz.h + "px") im.style.height = sz.h + "px";
+            if (!im.getAttribute("src")) {
+              reobserveUnloaded.push(el);
+            }
+          }
+        } else {
+          el = buildThumbItemEl(doc, pg, pno === state.currentPage, Boolean(selSet[pno]));
+          if (obs) obs.observe(el);
+        }
+        orderedEls.push(el);
+      }
+
+      Object.keys(existingByKey).forEach(function (ok) {
+        if (!keepKeys[ok]) {
+          var oldEl = existingByKey[ok];
+          if (obs) obs.unobserve(oldEl);
+          var oldIm = oldEl.querySelector("img");
+          if (oldIm) thumbVisibleImgs.delete(oldIm);
+          oldEl.remove();
+        }
+      });
+
+      var cursor = box.firstElementChild;
+      for (var oi = 0; oi < orderedEls.length; oi++) {
+        var want = orderedEls[oi];
+        if (cursor === dropLine) cursor = cursor.nextElementSibling;
+        if (want === cursor) {
+          cursor = cursor.nextElementSibling;
+        } else {
+          box.insertBefore(want, cursor || dropLine || null);
+        }
+      }
+      if (dropLine.parentNode !== box || dropLine !== box.lastElementChild) {
+        box.appendChild(dropLine);
+      }
+
+      box.scrollTop = prevScrollTop;
+      if (obs && reobserveUnloaded.length > 0) {
+        for (var rj = 0; rj < reobserveUnloaded.length; rj++) {
+          obs.unobserve(reobserveUnloaded[rj]);
+          obs.observe(reobserveUnloaded[rj]);
+        }
+      }
+      state.thumbImgs = createLazyThumbMap(doc);
+      return;
+    }
+
+    resetThumbLoader();
+    box.innerHTML = "";
+    var newObs = ensureThumbObserver(box);
+    var frag = document.createDocumentFragment();
+    for (var j = 0; j < doc.pages.length; j++) {
+      var pgNew = doc.pages[j];
+      var itemEl = buildThumbItemEl(doc, pgNew, pgNew.page === state.currentPage, Boolean(selSet[pgNew.page]));
+      frag.appendChild(itemEl);
+      if (newObs) newObs.observe(itemEl);
+    }
+    var dl = document.createElement("div");
+    dl.id = "thumb-drop-line";
+    dl.className = "thumb-drop-line hidden";
+    frag.appendChild(dl);
+    box.appendChild(frag);
+    thumbRenderedDocId = doc.doc_id;
+    state.thumbImgs = createLazyThumbMap(doc);
   }
 
   function renderThumbnailsActiveOnly(shouldFocus) {
@@ -1044,6 +1462,7 @@
   function closeDoc(docId) {
     api("DELETE", "/api/docs/" + docId).then(function () {
       delete state.fileHandles[docId];
+      evictClientCachesForDoc(docId);
       if (state.activeDocId === docId) state.activeDocId = null;
       return syncDocsList();
     }).catch(function (e) { showToast("خطأ عند إغلاق التبويب: " + e.message, "err"); });

@@ -30,9 +30,11 @@ class OpenDocument:
     dirty: bool = False
     revision: int = 1
     page_count: int = 0
+    page_keys: List[str] = field(default_factory=list)
+    _next_page_key_seq: int = 1
     closed: bool = False
-    undo_stack: List[Tuple[bytes, str]] = field(default_factory=list)
-    redo_stack: List[Tuple[bytes, str]] = field(default_factory=list)
+    undo_stack: List[Tuple[bytes, str, Optional[List[str]]]] = field(default_factory=list)
+    redo_stack: List[Tuple[bytes, str, Optional[List[str]]]] = field(default_factory=list)
     origin_doc_id: Optional[str] = None
     origin_action_label: str = ""
     origin_group_ids: List[str] = field(default_factory=list)
@@ -135,13 +137,14 @@ class DocumentStore:
         self._lock = threading.RLock()
         self._docs: OrderedDict[str, OpenDocument] = OrderedDict()
         self._recent_paths: List[str] = []
-        self._png_cache: OrderedDict[Tuple[str, int, str], bytes] = OrderedDict()
+        self._png_cache: OrderedDict[Tuple[str, str, str], bytes] = OrderedDict()
         self._cache_bytes: int = 0
-        self._inflight: Dict[Tuple[str, int, str], threading.Event] = {}
+        self._inflight: Dict[Tuple[str, str, str], threading.Event] = {}
         self._temp_files: OrderedDict[str, Tuple[str, bytes]] = OrderedDict()
         self._closed: bool = False
+        # Leave CPU cores free for foreground HTTP page/thumb requests
         self._warm_pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(6, HANDLE_POOL_SIZE),
+            max_workers=min(4, max(2, HANDLE_POOL_SIZE - 2)),
             thread_name_prefix="pdfwarm",
         )
 
@@ -194,6 +197,26 @@ class DocumentStore:
         except Exception:
             pass
 
+    def _alloc_page_keys(self, d: OpenDocument, count: int) -> List[str]:
+        start = d._next_page_key_seq
+        d._next_page_key_seq = start + max(0, count)
+        return [f"k{i}" for i in range(start, start + max(0, count))]
+
+    def _ensure_page_keys(self, d: OpenDocument, count: int) -> List[str]:
+        if len(d.page_keys) != count:
+            d.page_keys = self._alloc_page_keys(d, count)
+        return d.page_keys
+
+    def _copy_cached_page_key(self, doc_id: str, src_key: str, dst_key: str) -> None:
+        """Share immutable cached image bytes with a duplicated page key in O(1)."""
+        to_copy = [
+            (tag, data)
+            for (did, pk, tag), data in self._png_cache.items()
+            if did == doc_id and pk == src_key
+        ]
+        for tag, data in to_copy:
+            self._put_cache((doc_id, dst_key, tag), data)
+
     def _evict_doc_cache(self, doc_id: str) -> None:
         stale = [k for k in self._png_cache if k[0] == doc_id]
         for k in stale:
@@ -201,7 +224,7 @@ class DocumentStore:
             if old is not None:
                 self._cache_bytes = max(0, self._cache_bytes - len(old))
 
-    def _put_cache(self, key: Tuple[str, int, str], data: bytes) -> None:
+    def _put_cache(self, key: Tuple[str, str, str], data: bytes) -> None:
         prev = self._png_cache.get(key)
         if prev is not None:
             self._cache_bytes = max(0, self._cache_bytes - len(prev))
@@ -223,27 +246,32 @@ class DocumentStore:
         fmt: str,
         thumbs: List[int],
     ) -> None:
-        if self._closed:
+        if self._closed or (not pages and not thumbs):
             return
         eff_scale = round(max(0.25, min(4.0, float(scale))) * 20.0) / 20.0
         fmt_norm = "jpg" if str(fmt).lower() in ("jpg", "jpeg") else "png"
-        jobs: List[Tuple[int, float, bool, str]] = []
+        jobs: List[Tuple[int, str, float, bool, str]] = []
         with self._lock:
             d = self._docs.get(doc_id)
             if not d or d.revision != rev:
                 return
+            pkeys = d.page_keys
             for pno in pages:
-                tag = f"pg_{pno}_{eff_scale:.2f}_{fmt_norm}"
-                key = (doc_id, rev, tag)
-                if key not in self._png_cache and key not in self._inflight:
-                    jobs.append((pno, eff_scale, False, fmt_norm))
+                if 1 <= pno <= len(pkeys):
+                    pk = pkeys[pno - 1]
+                    tag = f"pg_{eff_scale:.2f}_{fmt_norm}"
+                    key = (doc_id, pk, tag)
+                    if key not in self._png_cache and key not in self._inflight:
+                        jobs.append((pno, pk, eff_scale, False, fmt_norm))
             for tp in thumbs:
-                tag = f"th_{tp}_1.00_jpg"
-                key = (doc_id, rev, tag)
-                if key not in self._png_cache and key not in self._inflight:
-                    jobs.append((tp, 1.0, True, "jpg"))
+                if 1 <= tp <= len(pkeys):
+                    pk = pkeys[tp - 1]
+                    tag = "th_1.00_jpg"
+                    key = (doc_id, pk, tag)
+                    if key not in self._png_cache and key not in self._inflight:
+                        jobs.append((tp, pk, 1.0, True, "jpg"))
 
-        def _warm_one(pno: int, sc: float, is_th: bool, fnorm: str) -> None:
+        def _warm_one(pno: int, pk: str, sc: float, is_th: bool, fnorm: str) -> None:
             if self._closed:
                 return
             try:
@@ -252,14 +280,14 @@ class DocumentStore:
                     if not cur or cur.revision != rev:
                         return
                 self.render_page_image(
-                    doc_id, pno, scale=sc, is_thumb=is_th, fmt=fnorm, prefetch=False
+                    doc_id, pno, scale=sc, is_thumb=is_th, fmt=fnorm, prefetch=False, page_key=pk
                 )
             except Exception:
                 pass
 
-        for pno, sc, is_th, fnorm in jobs:
+        for pno, pk, sc, is_th, fnorm in jobs:
             try:
-                self._warm_pool.submit(_warm_one, pno, sc, is_th, fnorm)
+                self._warm_pool.submit(_warm_one, pno, pk, sc, is_th, fnorm)
             except Exception:
                 break
 
@@ -307,7 +335,7 @@ class DocumentStore:
                     self._add_recent(abs_p)
                     return self.get_doc_info(existing.doc_id)
             doc_id = uuid.uuid4().hex[:10]
-            self._docs[doc_id] = OpenDocument(
+            new_doc = OpenDocument(
                 doc_id=doc_id,
                 name=name,
                 pdf_bytes=raw,
@@ -317,15 +345,17 @@ class DocumentStore:
                 preflight_cache=pre,
                 preflight_rev=1,
             )
+            self._ensure_page_keys(new_doc, pc)
+            self._docs[doc_id] = new_doc
             self._add_recent(abs_p)
             info = self.get_doc_info(doc_id)
         self._schedule_warmup(
             doc_id,
             1,
-            [p for p in (1, 2, 3) if p <= pc],
+            [p for p in (1, 2) if p <= pc],
             1.45,
             "jpg",
-            list(range(1, min(pc, 12) + 1)),
+            list(range(1, min(pc, 8) + 1)),
         )
         return info
 
@@ -359,7 +389,7 @@ class DocumentStore:
             clean_name += ".pdf"
         with self._lock:
             doc_id = uuid.uuid4().hex[:10]
-            self._docs[doc_id] = OpenDocument(
+            new_doc = OpenDocument(
                 doc_id=doc_id,
                 name=clean_name,
                 pdf_bytes=pdf_bytes,
@@ -369,14 +399,16 @@ class DocumentStore:
                 preflight_cache=pre,
                 preflight_rev=1,
             )
+            self._ensure_page_keys(new_doc, pc)
+            self._docs[doc_id] = new_doc
             info = self.get_doc_info(doc_id)
         self._schedule_warmup(
             doc_id,
             1,
-            [p for p in (1, 2, 3) if p <= pc],
+            [p for p in (1, 2) if p <= pc],
             1.45,
             "jpg",
-            list(range(1, min(pc, 12) + 1)),
+            list(range(1, min(pc, 8) + 1)),
         )
         return info
 
@@ -412,7 +444,7 @@ class DocumentStore:
                 self._docs[origin_doc_id].derived_redo_stack.clear()
             for idx, (clean_name, raw_bytes, pc, pre) in enumerate(prepared):
                 did = group_ids[idx]
-                self._docs[did] = OpenDocument(
+                new_doc = OpenDocument(
                     doc_id=did,
                     name=clean_name,
                     pdf_bytes=raw_bytes,
@@ -427,16 +459,18 @@ class DocumentStore:
                     preflight_cache=pre,
                     preflight_rev=1,
                 )
+                self._ensure_page_keys(new_doc, pc)
+                self._docs[did] = new_doc
             for did in group_ids:
                 infos.append(self.get_doc_info(did))
         for did, (_clean_name, _raw_bytes, pc, _pre) in zip(group_ids, prepared):
             self._schedule_warmup(
                 did,
                 1,
-                [p for p in (1, 2, 3) if p <= pc],
+                [p for p in (1, 2) if p <= pc],
                 1.45,
                 "jpg",
-                list(range(1, min(pc, 12) + 1)),
+                list(range(1, min(pc, 8) + 1)),
             )
         return infos
 
@@ -508,6 +542,12 @@ class DocumentStore:
                 d.preflight_cache = pre
                 d.preflight_rev = rev
                 d.page_count = pre["page_count"]
+            pkeys = self._ensure_page_keys(d, int(pre["page_count"]))
+            pages_with_keys = [
+                {**p, "key": pkeys[i]}
+                for i, p in enumerate(pre["pages"])
+            ]
+            pre_out = {**pre, "pages": pages_with_keys}
             return {
                 "doc_id": d.doc_id,
                 "name": d.name,
@@ -523,7 +563,7 @@ class DocumentStore:
                     else (d.derived_redo_stack[-1]["label"] if d.derived_redo_stack else "")
                 ),
                 "size_bytes": len(d.pdf_bytes),
-                **pre,
+                **pre_out,
             }
 
     def get_page_trim_dims(self, doc_id: str) -> List[Tuple[float, float]]:
@@ -540,19 +580,30 @@ class DocumentStore:
             dims.append((max(1.0, pw), max(1.0, ph)))
         return dims
 
-    def commit_mutation(self, doc_id: str, new_bytes: bytes, action_label: str = "تعديل") -> Dict:
+    def commit_mutation(
+        self,
+        doc_id: str,
+        new_bytes: bytes,
+        action_label: str = "تعديل",
+        source_order: Optional[List[Optional[int]]] = None,
+        invalidated_indices: Optional[List[int]] = None,
+    ) -> Dict:
         with pymupdf.open(stream=new_bytes, filetype="pdf") as check_doc:
             pc = len(check_doc)
             if pc == 0:
                 raise ValueError("لا يمكن ترك المستند بدون صفحات.")
             pre = inspect_pdf_preflight(new_bytes, pm_doc=check_doc)
+        warm_pages: List[int] = []
+        warm_thumbs: List[int] = []
         with self._lock:
             d = self._docs.get(doc_id)
             if not d:
                 raise KeyError(f"المستند غير مفتوح: {doc_id}")
+            old_keys = list(self._ensure_page_keys(d, max(d.page_count, len(d.page_keys))))
+            preserved_cache = False
             with d._pool_lock:
                 self._invalidate_doc_runtime(d)
-                d.undo_stack.append((d.pdf_bytes, action_label))
+                d.undo_stack.append((d.pdf_bytes, action_label, list(old_keys)))
                 if len(d.undo_stack) > MAX_UNDO_STATES:
                     d.undo_stack.pop(0)
                 d.redo_stack.clear()
@@ -563,11 +614,50 @@ class DocumentStore:
                 d.page_count = pc
                 d.preflight_cache = pre
                 d.preflight_rev = d.revision
-            self._evict_doc_cache(doc_id)
+
+                if source_order is not None and len(source_order) == pc:
+                    preserved_cache = True
+                    seen_src = set()
+                    new_keys: List[str] = []
+                    for new_idx, old_idx in enumerate(source_order):
+                        if old_idx is not None and 0 <= old_idx < len(old_keys):
+                            sk = old_keys[old_idx]
+                            if sk not in seen_src:
+                                seen_src.add(sk)
+                                new_keys.append(sk)
+                            else:
+                                dk = self._alloc_page_keys(d, 1)[0]
+                                new_keys.append(dk)
+                                self._copy_cached_page_key(doc_id, sk, dk)
+                        else:
+                            nk = self._alloc_page_keys(d, 1)[0]
+                            new_keys.append(nk)
+                            if len(warm_thumbs) < 8:
+                                warm_thumbs.append(new_idx + 1)
+                            if len(warm_pages) < 2:
+                                warm_pages.append(new_idx + 1)
+                    d.page_keys = new_keys
+                elif invalidated_indices is not None and pc == len(old_keys):
+                    preserved_cache = True
+                    inv_set = {int(i) for i in invalidated_indices if 0 <= int(i) < pc}
+                    new_keys = list(old_keys)
+                    for idx in sorted(inv_set):
+                        new_keys[idx] = self._alloc_page_keys(d, 1)[0]
+                        if len(warm_thumbs) < 8:
+                            warm_thumbs.append(idx + 1)
+                        if len(warm_pages) < 2:
+                            warm_pages.append(idx + 1)
+                    d.page_keys = new_keys
+                else:
+                    d.page_keys = self._alloc_page_keys(d, pc)
+                    warm_pages = [p for p in (1, 2) if p <= pc]
+                    warm_thumbs = list(range(1, min(pc, 8) + 1))
+
+            if not preserved_cache:
+                self._evict_doc_cache(doc_id)
             info = self.get_doc_info(doc_id)
-        self._schedule_warmup(
-            doc_id, info["revision"], [p for p in (1, 2) if p <= pc], 1.45, "jpg", list(range(1, min(pc, 10) + 1))
-        )
+        if warm_pages or warm_thumbs:
+            self._schedule_warmup(doc_id, info["revision"], warm_pages, 1.45, "jpg", warm_thumbs)
         return info
 
     def undo(self, doc_id: str) -> Dict:
@@ -581,17 +671,25 @@ class DocumentStore:
             if d.undo_stack:
                 with d._pool_lock:
                     self._invalidate_doc_runtime(d)
-                    prev_bytes, label = d.undo_stack.pop()
-                    d.redo_stack.append((d.pdf_bytes, label))
+                    snap = d.undo_stack.pop()
+                    prev_bytes, label = snap[0], snap[1]
+                    prev_keys = snap[2] if len(snap) > 2 else None
+                    d.redo_stack.append((d.pdf_bytes, label, list(d.page_keys)))
                     d.pdf_bytes = prev_bytes
                     d.dirty = True
                     d.revision += 1
                     d.page_count = 0
-                self._evict_doc_cache(doc_id)
+                    if prev_keys is not None:
+                        d.page_keys = list(prev_keys)
+                    else:
+                        d.page_keys = []
+                if prev_keys is None:
+                    self._evict_doc_cache(doc_id)
                 info = self.get_doc_info(doc_id)
                 info["undone_label"] = label
                 upc = info["page_count"]
-                warm_args = (doc_id, info["revision"], [p for p in (1, 2) if p <= upc], 1.45, "jpg", list(range(1, min(upc, 10) + 1)))
+                if prev_keys is None:
+                    warm_args = (doc_id, info["revision"], [p for p in (1, 2) if p <= upc], 1.45, "jpg", list(range(1, min(upc, 8) + 1)))
 
             # 2. Derived tool-created document undo (booklet, slides, resize, n-up, step-repeat, trim-shift, compress, split, merge)
             elif d.origin_action_label:
@@ -649,7 +747,7 @@ class DocumentStore:
                             extra_closed.append(gid)
                         with d._pool_lock:
                             self._invalidate_doc_runtime(d)
-                            d.redo_stack.append((d.pdf_bytes, label))
+                            d.redo_stack.append((d.pdf_bytes, label, list(d.page_keys)))
                             d.pdf_bytes = fallback_bytes
                             if fallback_name:
                                 d.name = fallback_name
@@ -661,13 +759,14 @@ class DocumentStore:
                             d.dirty = True
                             d.revision += 1
                             d.page_count = 0
+                            d.page_keys = []
                         self._evict_doc_cache(doc_id)
                         info = self.get_doc_info(doc_id)
                         info["undone_label"] = label
                         if extra_closed:
                             info["closed_doc_ids"] = extra_closed
                         upc = info["page_count"]
-                        warm_args = (doc_id, info["revision"], [p for p in (1, 2) if p <= upc], 1.45, "jpg", list(range(1, min(upc, 10) + 1)))
+                        warm_args = (doc_id, info["revision"], [p for p in (1, 2) if p <= upc], 1.45, "jpg", list(range(1, min(upc, 8) + 1)))
                     else:
                         for gid in group_ids:
                             removed = self._docs.pop(gid, None)
@@ -698,17 +797,25 @@ class DocumentStore:
             if d.redo_stack:
                 with d._pool_lock:
                     self._invalidate_doc_runtime(d)
-                    nxt_bytes, label = d.redo_stack.pop()
-                    d.undo_stack.append((d.pdf_bytes, label))
+                    snap = d.redo_stack.pop()
+                    nxt_bytes, label = snap[0], snap[1]
+                    nxt_keys = snap[2] if len(snap) > 2 else None
+                    d.undo_stack.append((d.pdf_bytes, label, list(d.page_keys)))
                     d.pdf_bytes = nxt_bytes
                     d.dirty = True
                     d.revision += 1
                     d.page_count = 0
-                self._evict_doc_cache(doc_id)
+                    if nxt_keys is not None:
+                        d.page_keys = list(nxt_keys)
+                    else:
+                        d.page_keys = []
+                if nxt_keys is None:
+                    self._evict_doc_cache(doc_id)
                 info = self.get_doc_info(doc_id)
                 info["redone_label"] = label
                 rpc = info["page_count"]
-                warm_args = (doc_id, info["revision"], [p for p in (1, 2) if p <= rpc], 1.45, "jpg", list(range(1, min(rpc, 10) + 1)))
+                if nxt_keys is None:
+                    warm_args = (doc_id, info["revision"], [p for p in (1, 2) if p <= rpc], 1.45, "jpg", list(range(1, min(rpc, 8) + 1)))
             elif d.derived_redo_stack:
                 entry = d.derived_redo_stack.pop()
                 recreate_spec = (entry, d.pdf_bytes, d.name)
@@ -822,11 +929,13 @@ class DocumentStore:
         is_thumb: bool = False,
         fmt: str = "png",
         prefetch: bool = True,
+        page_key: Optional[str] = None,
     ) -> bytes:
         fmt_norm = "jpg" if str(fmt).lower() in ("jpg", "jpeg") else "png"
         eff_scale = 1.0 if is_thumb else (round(max(0.25, min(4.0, float(scale))) * 20.0) / 20.0)
-        tag = f"{'th' if is_thumb else 'pg'}_{page_num_1based}_{eff_scale:.2f}_{fmt_norm}"
+        tag = f"{'th' if is_thumb else 'pg'}_{eff_scale:.2f}_{fmt_norm}"
 
+        resolved_pno = max(1, int(page_num_1based))
         while True:
             wait_ev: Optional[threading.Event] = None
             with self._lock:
@@ -835,12 +944,36 @@ class DocumentStore:
                     raise KeyError(f"المستند غير مفتوح: {doc_id}")
                 rev = d.revision
                 pc = d.page_count
-                key = (doc_id, rev, tag)
-                cached = self._png_cache.get(key)
-                if cached is not None:
-                    self._png_cache.move_to_end(key)
-                    img_bytes = cached
-                    break
+                if pc > 0:
+                    pkeys = self._ensure_page_keys(d, pc)
+                else:
+                    pkeys = d.page_keys
+
+                if page_key:
+                    pk = str(page_key)
+                    cached = self._png_cache.get((doc_id, pk, tag))
+                    if cached is not None:
+                        self._png_cache.move_to_end((doc_id, pk, tag))
+                        img_bytes = cached
+                        if pk in pkeys:
+                            resolved_pno = pkeys.index(pk) + 1
+                        break
+                    try:
+                        idx_lookup = pkeys.index(pk)
+                    except ValueError as exc:
+                        raise KeyError(f"الصفحة غير موجودة: {pk}") from exc
+                    resolved_pno = idx_lookup + 1
+                else:
+                    idx_lookup = max(0, min(max(0, len(pkeys) - 1), int(page_num_1based) - 1))
+                    pk = pkeys[idx_lookup] if pkeys else f"p{page_num_1based}"
+                    resolved_pno = idx_lookup + 1
+                    cached = self._png_cache.get((doc_id, pk, tag))
+                    if cached is not None:
+                        self._png_cache.move_to_end((doc_id, pk, tag))
+                        img_bytes = cached
+                        break
+
+                key = (doc_id, pk, tag)
                 existing_ev = self._inflight.get(key)
                 if existing_ev is not None:
                     wait_ev = existing_ev
@@ -853,20 +986,27 @@ class DocumentStore:
 
             try:
                 pm, pm_rev = self._checkout_pm_doc(d)
+                if pm_rev != rev:
+                    self._return_pm_doc(d, pm, pm_rev)
+                    continue
                 try:
                     if pc <= 0:
                         pc = len(pm)
-                    idx = max(0, min(len(pm) - 1, int(page_num_1based) - 1))
+                    idx = max(0, min(len(pm) - 1, resolved_pno - 1))
                     pg = pm[idx]
                     if is_thumb:
                         vr = pg.rect
-                        zoom = min(0.45, 170.0 / max(1.0, float(vr.width)))
+                        zoom = min(
+                            0.45,
+                            170.0 / max(1.0, float(vr.width)),
+                            220.0 / max(1.0, float(vr.height)),
+                        )
                         mat = pymupdf.Matrix(zoom, zoom)
                     else:
                         mat = pymupdf.Matrix(eff_scale, eff_scale)
                     pix = pg.get_pixmap(matrix=mat, alpha=False)
                     if fmt_norm == "jpg":
-                        img_bytes = pix.tobytes("jpeg", jpg_quality=(76 if is_thumb else 86))
+                        img_bytes = pix.tobytes("jpeg", jpg_quality=(74 if is_thumb else 86))
                     else:
                         img_bytes = pix.tobytes("png")
                 finally:
@@ -875,7 +1015,7 @@ class DocumentStore:
                 with self._lock:
                     cur = self._docs.get(doc_id)
                     if cur and cur.revision == pm_rev:
-                        self._put_cache((doc_id, pm_rev, tag), img_bytes)
+                        self._put_cache((doc_id, pk, tag), img_bytes)
                 break
             finally:
                 with self._lock:
@@ -887,15 +1027,14 @@ class DocumentStore:
             adj = [
                 p
                 for p in (
-                    page_num_1based + 1,
-                    page_num_1based + 2,
-                    page_num_1based + 3,
-                    page_num_1based - 1,
+                    resolved_pno + 1,
+                    resolved_pno + 2,
+                    resolved_pno - 1,
                 )
                 if 1 <= p <= pc
             ]
-            th_end = min(pc, page_num_1based + 8)
-            th_pages = list(range(max(1, page_num_1based), th_end + 1))
+            th_end = min(pc, resolved_pno + 6)
+            th_pages = list(range(max(1, resolved_pno), th_end + 1))
             self._schedule_warmup(doc_id, rev, adj, eff_scale, fmt_norm, th_pages)
 
         return img_bytes

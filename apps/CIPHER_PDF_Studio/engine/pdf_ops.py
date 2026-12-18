@@ -1098,6 +1098,10 @@ def insert_pages(
     cfg = opts or {}
     insert_type = (cfg.get("insert_type") or "blank").strip().lower()
     where = (cfg.get("where") or "after_current").strip().lower()
+    if where == "end":
+        where = "after_last"
+    elif where == "start":
+        where = "before_first"
     at_intervals = bool(cfg.get("at_intervals", False))
     interval_every = max(1, int(cfg.get("interval_every") or 1))
     count = max(1, min(500, int(cfg.get("count") or 1)))
@@ -1139,68 +1143,109 @@ def insert_pages(
                 bw, bh = float(rr.width), float(rr.height)
             src_indices = []
 
-        out_doc = pymupdf.open()
+        def _contiguous_runs(idxs: List[int]) -> List[Tuple[int, int]]:
+            if not idxs:
+                return []
+            runs: List[Tuple[int, int]] = []
+            s = e = idxs[0]
+            for v in idxs[1:]:
+                if v == e + 1:
+                    e = v
+                else:
+                    runs.append((s, e))
+                    s = e = v
+            runs.append((s, e))
+            return runs
 
-        def append_inserted() -> int:
+        def _insert_into(target_doc: pymupdf.Document, start_at: int) -> int:
             added = 0
+            pos_cur = start_at
             if insert_type == "from_file" and src_doc is not None:
-                for _ in range(count if cfg.get("repeat_source", False) else 1):
-                    for si in src_indices:
-                        out_doc.insert_pdf(src_doc, from_page=si, to_page=si)
-                        added += 1
+                reps = count if cfg.get("repeat_source", False) else 1
+                runs = _contiguous_runs(src_indices)
+                for _ in range(reps):
+                    for r0, r1 in runs:
+                        target_doc.insert_pdf(src_doc, from_page=r0, to_page=r1, start_at=pos_cur)
+                        span = (r1 - r0) + 1
+                        pos_cur += span
+                        added += span
             else:
                 for _ in range(count):
-                    out_doc.new_page(width=bw, height=bh)
+                    target_doc.new_page(pno=pos_cur, width=bw, height=bh)
+                    pos_cur += 1
                     added += 1
             return added
 
-        inserted_total = 0
-        if where == "as_new_doc":
-            inserted_total += append_inserted()
-        elif at_intervals:
-            for idx in range(n_main):
-                is_before = where in ("before_current", "before_first")
-                if is_before and (idx % interval_every == 0):
-                    inserted_total += append_inserted()
-                out_doc.insert_pdf(main_doc, from_page=idx, to_page=idx)
-                if (not is_before) and ((idx + 1) % interval_every == 0):
-                    inserted_total += append_inserted()
-        else:
-            if where == "before_first":
-                pos, after = 0, False
-            elif where == "after_last":
-                pos, after = n_main - 1, True
-            elif where == "before_current":
-                pos, after = cur_idx, False
-            elif where == "after_current":
-                pos, after = cur_idx, True
-            elif where == "after_page":
-                target_p = resolve_single_page_expr(cfg.get("after_page_expr") or 1, n_main)
-                if target_p <= 0:
-                    pos, after = 0, False
+        try:
+            inserted_total = 0
+            source_order: Optional[List[Optional[int]]] = None
+
+            # Fast in-place insertion avoids copying all existing pages & duplicating shared PDF XObjects
+            if where != "as_new_doc" and not at_intervals:
+                if where == "before_first":
+                    insert_at = 0
+                elif where == "after_last":
+                    insert_at = n_main
+                elif where == "before_current":
+                    insert_at = cur_idx
+                elif where == "after_current":
+                    insert_at = cur_idx + 1
+                elif where == "after_page":
+                    target_p = resolve_single_page_expr(cfg.get("after_page_expr") or 1, n_main)
+                    insert_at = 0 if target_p <= 0 else min(n_main, target_p)
                 else:
-                    pos, after = target_p - 1, True
-            else:
-                pos, after = cur_idx, True
+                    insert_at = cur_idx + 1
 
-            for idx in range(n_main):
-                if idx == pos and not after:
-                    inserted_total += append_inserted()
-                out_doc.insert_pdf(main_doc, from_page=idx, to_page=idx)
-                if idx == pos and after:
-                    inserted_total += append_inserted()
+                inserted_total = _insert_into(main_doc, insert_at)
+                out_bytes = main_doc.tobytes(garbage=0)
+                out_count = len(main_doc)
+                source_order = list(range(0, insert_at)) + [None] * inserted_total + list(range(insert_at, n_main))
+                return out_bytes, {
+                    "inserted_count": inserted_total,
+                    "new_page_count": out_count,
+                    "as_new_doc": False,
+                    "source_order": source_order,
+                }
 
-        if src_doc is not None:
-            src_doc.close()
+            out_doc = pymupdf.open()
+            try:
+                if where == "as_new_doc":
+                    inserted_total += _insert_into(out_doc, 0)
+                else:
+                    # at_intervals: copy main_doc in contiguous chunks between insertion points
+                    source_order = []
+                    is_before = where in ("before_current", "before_first")
+                    idx = 0
+                    while idx < n_main:
+                        if is_before and (idx % interval_every == 0):
+                            added = _insert_into(out_doc, len(out_doc))
+                            inserted_total += added
+                            source_order.extend([None] * added)
+                        chunk_end = min(n_main - 1, idx + interval_every - 1)
+                        out_doc.insert_pdf(main_doc, from_page=idx, to_page=chunk_end)
+                        source_order.extend(range(idx, chunk_end + 1))
+                        if (not is_before) and ((chunk_end + 1) % interval_every == 0):
+                            added = _insert_into(out_doc, len(out_doc))
+                            inserted_total += added
+                            source_order.extend([None] * added)
+                        idx = chunk_end + 1
 
-        out_bytes = out_doc.tobytes(garbage=3, deflate=True)
-        out_count = len(out_doc)
-        out_doc.close()
-        return out_bytes, {
-            "inserted_count": inserted_total,
-            "new_page_count": out_count,
-            "as_new_doc": (where == "as_new_doc"),
-        }
+                out_bytes = out_doc.tobytes(garbage=1)
+                out_count = len(out_doc)
+            finally:
+                out_doc.close()
+
+            meta_out: Dict = {
+                "inserted_count": inserted_total,
+                "new_page_count": out_count,
+                "as_new_doc": (where == "as_new_doc"),
+            }
+            if source_order is not None:
+                meta_out["source_order"] = source_order
+            return out_bytes, meta_out
+        finally:
+            if src_doc is not None:
+                src_doc.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1322,7 +1367,11 @@ def define_bleed(pdf_bytes: bytes, opts: Optional[Dict] = None) -> Tuple[bytes, 
 
             out_buf = io.BytesIO()
             pk.save(out_buf)
-            return out_buf.getvalue(), {"affected_count": len(index_set), "bleed_mode": mode}
+            return out_buf.getvalue(), {
+                "affected_count": len(index_set),
+                "affected_indices": sorted(index_set),
+                "bleed_mode": mode,
+            }
         finally:
             pk.close()
 
@@ -1440,7 +1489,12 @@ def page_tools(pdf_bytes: bytes, opts: Optional[Dict] = None) -> Tuple[bytes, Di
                     pg.set_rotation((cur_rot + delta) % 360)
             out_bytes = src_doc.tobytes(garbage=1)
             out_count = len(src_doc)
-            return out_bytes, {"action": action, "new_page_count": out_count, "affected_count": len(indices)}
+            return out_bytes, {
+                "action": action,
+                "new_page_count": out_count,
+                "affected_count": len(indices),
+                "rotated_indices": sorted(index_set),
+            }
         else:
             raise ValueError(f"أمر أدوات الصفحات غير معروف: {action}")
 
@@ -1465,7 +1519,12 @@ def page_tools(pdf_bytes: bytes, opts: Optional[Dict] = None) -> Tuple[bytes, Di
                 out_count = len(out_doc)
             finally:
                 out_doc.close()
-        return out_bytes, {"action": action, "new_page_count": out_count, "affected_count": len(indices)}
+        return out_bytes, {
+            "action": action,
+            "new_page_count": out_count,
+            "affected_count": len(indices),
+            "source_order": list(new_order),
+        }
 
 
 # ---------------------------------------------------------------------------

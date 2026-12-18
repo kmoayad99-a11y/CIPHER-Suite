@@ -541,17 +541,27 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     ext = file_part.rsplit(".", 1)[-1].lower() if "." in file_part else "png"
                     fmt_q = (qs.get("fmt") or [ext])[0].lower()
                     is_jpg = fmt_q in ("jpg", "jpeg")
-                    p_str = file_part.split(".")[0]
-                    pno = max(1, int(p_str))
+                    p_str = unquote(file_part.split(".")[0]).strip()
                     scale = float((qs.get("scale") or ["1.5"])[0])
-                    img = store.render_page_image(
-                        doc_id,
-                        pno,
-                        scale=scale,
-                        is_thumb=(sub == "thumb"),
-                        fmt="jpg" if is_jpg else "png",
-                    )
-                    cc_hdr = {"Cache-Control": "private, max-age=86400, immutable"} if qs.get("rev") else None
+                    if p_str.isdigit():
+                        img = store.render_page_image(
+                            doc_id,
+                            max(1, int(p_str)),
+                            scale=scale,
+                            is_thumb=(sub == "thumb"),
+                            fmt="jpg" if is_jpg else "png",
+                        )
+                        cc_hdr = {"Cache-Control": "private, max-age=86400, immutable"} if qs.get("rev") else None
+                    else:
+                        img = store.render_page_image(
+                            doc_id,
+                            1,
+                            scale=scale,
+                            is_thumb=(sub == "thumb"),
+                            fmt="jpg" if is_jpg else "png",
+                            page_key=p_str,
+                        )
+                        cc_hdr = {"Cache-Control": "private, max-age=86400, immutable"}
                     self._send_bytes(
                         HTTPStatus.OK,
                         "image/jpeg" if is_jpg else "image/png",
@@ -892,7 +902,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         inserted_page = min(n_main, cur_p)
                     else:
                         inserted_page = min(n_main, cur_p) + 1
-                    upd = store.commit_mutation(doc_id, out_b, f"إضافة صورة: {img_name}")
+                    upd = store.commit_mutation(
+                        doc_id,
+                        out_b,
+                        f"إضافة صورة: {img_name}",
+                        source_order=meta.get("source_order"),
+                    )
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -1172,13 +1187,23 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             )
                             self._send_json(HTTPStatus.OK, {"ok": True, "created_docs": created, "meta": meta, "all_docs": store.list_docs()})
                         else:
-                            upd = store.commit_mutation(doc_id, out_b, "إدراج صفحات")
+                            upd = store.commit_mutation(
+                                doc_id,
+                                out_b,
+                                "إدراج صفحات",
+                                source_order=meta.get("source_order"),
+                            )
                             self._send_json(HTTPStatus.OK, {"ok": True, "updated_doc": upd, "meta": meta, "all_docs": store.list_docs()})
                         return
 
                     if op == "bleed":
                         out_b, meta = pdf_ops.define_bleed(src_bytes, body)
-                        upd = store.commit_mutation(doc_id, out_b, "تعديل البليد")
+                        upd = store.commit_mutation(
+                            doc_id,
+                            out_b,
+                            "تعديل البليد",
+                            invalidated_indices=meta.get("affected_indices"),
+                        )
                         self._send_json(HTTPStatus.OK, {"ok": True, "updated_doc": upd, "meta": meta, "all_docs": store.list_docs()})
                         return
 
@@ -1192,7 +1217,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             "reorder": "ترتيب صفحات",
                             "copy_to": "نسخ صفحة بالسحب",
                         }
-                        upd = store.commit_mutation(doc_id, out_b, label_map.get(meta.get("action", ""), "تعديل صفحات"))
+                        upd = store.commit_mutation(
+                            doc_id,
+                            out_b,
+                            label_map.get(meta.get("action", ""), "تعديل صفحات"),
+                            source_order=meta.get("source_order"),
+                            invalidated_indices=meta.get("rotated_indices"),
+                        )
                         self._send_json(HTTPStatus.OK, {"ok": True, "updated_doc": upd, "meta": meta, "all_docs": store.list_docs()})
                         return
 
