@@ -24,6 +24,7 @@ pyinstaller `
   --version-file "$Root\version_info.txt" `
   --add-data "$Root\web;web" `
   --add-data "$Root\assets;assets" `
+  --add-data "$Root\update_config.json;." `
   --hidden-import "win32timezone" `
   --hidden-import "win32gui" `
   --hidden-import "win32con" `
@@ -36,6 +37,9 @@ pyinstaller `
   --hidden-import "openpyxl" `
   --hidden-import "lxml.etree" `
   --hidden-import "pymupdf" `
+  --hidden-import "vtracer" `
+  --hidden-import "fontTools" `
+  --collect-binaries "vtracer" `
   --exclude-module "torch" `
   --exclude-module "scipy" `
   --exclude-module "pandas" `

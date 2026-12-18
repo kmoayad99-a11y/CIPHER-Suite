@@ -16,6 +16,7 @@ import webview
 from engine.hooks import copy_files_to_clipboard
 from engine.media_tools import compress_to_zip
 from engine.router import (
+    IMAGE_FORMATS,
     _unique_out_path,
     convert_single_file,
     detect_format,
@@ -62,15 +63,41 @@ def set_windows_autostart(enabled: bool) -> None:
     except Exception:
         pass
 
-# Known sibling CIPHER PRO apps for 1-click handoff
-SIBLING_APPS = {
-    "cipher_print": [
-        r"c:\Users\Dell\Desktop\JFM\IDE\BatchPrint\dist\CIPHER_Print.exe",
-    ],
-    "cipher_pdf": [
-        r"c:\Users\Dell\Desktop\JFM\IDE\PrintShop_PDF_Studio\dist\CIPHER PDF Studio.exe",
-    ],
-}
+def _discover_sibling_apps() -> dict[str, list[str]]:
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    base_dir = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+    parent_dir = os.path.dirname(base_dir)
+    grandparent_dir = os.path.dirname(parent_dir)
+
+    print_cands = [
+        os.path.join(local_app, "CIPHER", "CIPHER_Print", "runtime", "pythonw.exe"),
+        os.path.join(parent_dir, "BatchPrint", "dist", "CIPHER_Print.exe"),
+        os.path.join(grandparent_dir, "BatchPrint", "dist", "CIPHER_Print.exe"),
+    ]
+    pdf_cands = [
+        os.path.join(local_app, "CIPHER", "CIPHER_PDF_Studio", "runtime", "pythonw.exe"),
+        os.path.join(parent_dir, "PrintShop_PDF_Studio", "dist", "CIPHER PDF Studio.exe"),
+        os.path.join(grandparent_dir, "PrintShop_PDF_Studio", "dist", "CIPHER PDF Studio.exe"),
+    ]
+    return {"cipher_print": print_cands, "cipher_pdf": pdf_cands}
+
+
+def _find_sibling_launch_cmd(app_key: str) -> list[str] | None:
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if app_key == "cipher_print":
+        pyw = os.path.join(local_app, "CIPHER", "CIPHER_Print", "runtime", "pythonw.exe")
+        app_py = os.path.join(local_app, "CIPHER", "CIPHER_Print", "app", "app.py")
+        if os.path.isfile(pyw) and os.path.isfile(app_py):
+            return [pyw, app_py]
+    elif app_key == "cipher_pdf":
+        pyw = os.path.join(local_app, "CIPHER", "CIPHER_PDF_Studio", "runtime", "pythonw.exe")
+        app_py = os.path.join(local_app, "CIPHER", "CIPHER_PDF_Studio", "app", "app.py")
+        if os.path.isfile(pyw) and os.path.isfile(app_py):
+            return [pyw, app_py]
+    for p in _discover_sibling_apps().get(app_key, []):
+        if p.lower().endswith(".exe") and os.path.isfile(p):
+            return [p]
+    return None
 
 
 def _format_bytes(size: int) -> str:
@@ -84,6 +111,9 @@ def _format_bytes(size: int) -> str:
 def _summarize_conversion(res: dict[str, Any], target_id: str) -> str:
     """Build a crisp Arabic human-readable summary of what was preserved (editable shapes, text, pages, size)."""
     parts: list[str] = []
+    out_paths = res.get("output_paths") or []
+    if len(out_paths) > 1:
+        parts.append(f"{len(out_paths)} ملفات")
     if res.get("slides"):
         parts.append(f"{res['slides']} شريحة")
     n_shapes = res.get("editable_shapes") or res.get("vector_shapes")
@@ -108,14 +138,37 @@ def _summarize_conversion(res: dict[str, Any], target_id: str) -> str:
         pct = max(0, round((1.0 - new / orig) * 100))
         parts.append(f"توفير {pct}% ({_format_bytes(new)})")
     eng = res.get("engine") or res.get("mode") or ""
-    if eng in ("word_native_reflow", "design_faithful_arabic_docx", "design_faithful_docx"):
-        parts.append("Word بالتصميم الكامل قابل للتعديل 100%")
-    elif eng == "pdf2docx":
+    if eng in (
+        "word_native_reflow",
+        "native_editable_docx",
+        "image_layered_editable_docx",
+        "image_reflow_editable_docx",
+        "design_faithful_arabic_docx",
+        "design_faithful_docx",
+    ):
+        parts.append("Word قابل للتعديل 100%")
+    elif eng in ("pdf2docx", "pdf2docx_editable"):
         parts.append("Word قابل للتعديل")
+    elif eng == "image_editable_pptx":
+        parts.append("PowerPoint فيكتور ونصوص قابلة للتعديل")
+    elif eng in ("vtracer_spline_svg", "vector_svg"):
+        parts.append("فيكتور مفتوح المصدر (مسارات بيزير)")
+    elif eng in (
+        "illustrator_native_jsx_editable",
+        "illustrator_native_svg_ai",
+        "illustrator_native_open_ai",
+        "clean_vector_svg_ai",
+        "clean_vector_pdf_ai",
+        "clean_unclipped_vector_ai",
+        "illustrator_com_native",
+        "illustrator_com",
+        "pdf_compatible_ai",
+    ):
+        parts.append("ملف AI مفتوح المصدر وقابل للتعديل")
+    elif eng == "legacy_office_upgrade":
+        parts.append("ترقية Office بدون فقدان تنسيق")
     elif eng in ("isnet-general-use", "isnet-general-use-ext"):
         parts.append("خلفية شفافة AI")
-    elif eng in ("illustrator_com_native", "illustrator_com", "pdf_compatible_ai"):
-        parts.append("فيكتور AI قابل للتعديل")
     if not parts:
         out_p = res.get("output_path", "")
         if out_p and os.path.isfile(out_p):
@@ -193,7 +246,8 @@ class CipherDropAPI:
             "source_formats": avail["source_formats"],
             "hidden_format": avail.get("hidden_format"),
             "sibling_apps": {
-                k: any(os.path.isfile(p) for p in v) for k, v in SIBLING_APPS.items()
+                "cipher_print": _find_sibling_launch_cmd("cipher_print") is not None,
+                "cipher_pdf": _find_sibling_launch_cmd("cipher_pdf") is not None,
             },
         }
 
@@ -289,7 +343,7 @@ class CipherDropAPI:
         from webview.dom import _dnd_state
 
         paths: list[str] = []
-        for _ in range(14):
+        for _ in range(60):
             raw = _dnd_state.get("paths")
             if raw:
                 paths = [p[1] if isinstance(p, (list, tuple)) and len(p) > 1 else str(p) for p in raw]
@@ -299,7 +353,6 @@ class CipherDropAPI:
         if not paths:
             return self.get_state()
         state = self.add_paths(paths)
-        # Re-activate window cleanly after OLE drop (especially when summoned via SW_SHOWNOACTIVATE)
         if self._on_activate:
             try:
                 self._on_activate()
@@ -315,10 +368,10 @@ class CipherDropAPI:
             directory=os.path.expanduser("~"),
             allow_multiple=True,
             file_types=(
-                "All Supported Files (*.ai;*.eps;*.svg;*.pdf;*.pptx;*.docx;*.xlsx;*.csv;*.png;*.jpg;*.jpeg;*.webp;*.txt)",
+                "All Supported Files (*.ai;*.eps;*.svg;*.pdf;*.pptx;*.ppt;*.docx;*.doc;*.rtf;*.xlsx;*.xlsm;*.xls;*.csv;*.tsv;*.txt;*.md;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.tif;*.tiff;*.ico)",
                 "Illustrator & Vector (*.ai;*.eps;*.svg;*.pdf)",
-                "Microsoft Office (*.pptx;*.docx;*.xlsx;*.csv;*.txt)",
-                "Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.tif;*.tiff)",
+                "Microsoft Office (*.pptx;*.ppt;*.docx;*.doc;*.rtf;*.xlsx;*.xlsm;*.xls;*.csv;*.tsv;*.txt;*.md)",
+                "Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.tif;*.tiff;*.ico)",
                 "All Files (*.*)",
             ),
         )
@@ -328,6 +381,7 @@ class CipherDropAPI:
 
     def add_paths(self, paths: list[str], replace_shelf: bool = False) -> dict[str, Any]:
         collected: list[str] = []
+        ignored_count = 0
         for p in paths or []:
             if not p:
                 continue
@@ -335,14 +389,21 @@ class CipherDropAPI:
             if os.path.isfile(ap):
                 if is_supported_file(ap):
                     collected.append(ap)
+                else:
+                    ignored_count += 1
             elif os.path.isdir(ap):
                 for entry in sorted(os.listdir(ap), key=str.lower):
                     fp = os.path.join(ap, entry)
-                    if os.path.isfile(fp) and is_supported_file(fp):
-                        collected.append(fp)
+                    if os.path.isfile(fp):
+                        if is_supported_file(fp):
+                            collected.append(fp)
+                        else:
+                            ignored_count += 1
 
         if not collected and not replace_shelf:
-            return self.get_state()
+            st = self.get_state()
+            st["ignored_count"] = ignored_count
+            return st
 
         with self._lock:
             if replace_shelf:
@@ -371,6 +432,7 @@ class CipherDropAPI:
                     }
                 )
             state = self._build_state_locked()
+            state["ignored_count"] = ignored_count
         self._emit_js("onCipherDropState", state)
         return state
 
@@ -439,22 +501,44 @@ class CipherDropAPI:
                 dt_s = round(time.perf_counter() - t0, 2)
                 new_results.append(self._make_result_card(res, "zip", "أرشيف مضغوط", dt_s))
             else:
-                for idx, it in enumerate(work_items, start=1):
+                # Filter mixed-batch items cleanly for format-specific quick actions & already-matching files
+                filtered_items: list[dict[str, Any]] = []
+                skipped_count = 0
+                for it in work_items:
+                    fmt = it.get("format") or detect_format(it["path"])
+                    if tgt in ("remove_bg", "compress_img") and fmt not in IMAGE_FORMATS:
+                        skipped_count += 1
+                        continue
+                    if tgt == "shrink_pdf" and fmt != "pdf":
+                        skipped_count += 1
+                        continue
+                    if fmt == tgt and os.path.splitext(it["path"])[1].lower() in (f".{tgt}", ".jpeg" if tgt == "jpg" else f".{tgt}"):
+                        skipped_count += 1
+                        continue
+                    filtered_items.append(it)
+
+                eff_total = max(1, len(filtered_items))
+                for idx, it in enumerate(filtered_items, start=1):
                     self._emit_js(
                         "onCipherDropProgress",
                         {
                             "current": idx,
-                            "total": total,
-                            "label": f"تحويل ({idx}/{total}): {it['name']} ⟶ {tgt.upper()}",
+                            "total": eff_total,
+                            "label": f"تحويل ({idx}/{eff_total}): {it['name']} ⟶ {tgt.upper()}",
                         },
                     )
                     t0 = time.perf_counter()
                     try:
                         res = convert_single_file(it["path"], tgt)
+                        if res.get("skipped"):
+                            skipped_count += 1
+                            continue
                         dt_s = round(time.perf_counter() - t0, 2)
                         new_results.append(self._make_result_card(res, tgt, it["name"], dt_s))
                     except Exception as exc:
                         errors.append(f"{it['name']}: {exc}")
+                if not filtered_items and skipped_count > 0:
+                    errors.append("كل الملفات الموجودة على الرفّ هي بالفعل بنفس الصيغة أو لا تنطبق عليها هذه العملية")
         except Exception as exc:
             errors.append(str(exc))
         finally:
@@ -475,14 +559,18 @@ class CipherDropAPI:
 
     def _make_result_card(self, res: dict[str, Any], target_id: str, src_name: str, elapsed_s: float) -> dict[str, Any]:
         out_p = os.path.abspath(res["output_path"])
+        all_paths = [os.path.abspath(p) for p in (res.get("output_paths") or [out_p]) if p and os.path.exists(p)]
+        if not all_paths:
+            all_paths = [out_p]
         try:
-            sz = os.path.getsize(out_p)
+            sz = sum(os.path.getsize(p) for p in all_paths if os.path.isfile(p))
         except OSError:
             sz = 0
         fmt = detect_format(out_p)
         return {
             "id": uuid.uuid4().hex[:10],
             "path": out_p,
+            "output_paths": all_paths,
             "name": os.path.basename(out_p),
             "folder": os.path.dirname(out_p),
             "source_name": src_name,
@@ -523,16 +611,15 @@ class CipherDropAPI:
             return {"ok": False, "error": str(exc)}
 
     def send_to_app(self, app_key: str, paths: list[str] | None = None) -> dict[str, Any]:
-        cands = SIBLING_APPS.get(app_key, [])
-        exe = next((p for p in cands if os.path.isfile(p)), None)
-        if not exe:
+        cmd = _find_sibling_launch_cmd(app_key)
+        if not cmd:
             return {"ok": False, "error": "التطبيق غير مثبّت في المسار المتوقع"}
         target_paths = [p for p in (paths or []) if p and os.path.isfile(p)]
         if not target_paths:
             with self._lock:
                 target_paths = [it["path"] for it in self._items if os.path.isfile(it["path"])]
         try:
-            subprocess.Popen([exe] + target_paths)
+            subprocess.Popen(cmd + target_paths)
             return {"ok": True}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}

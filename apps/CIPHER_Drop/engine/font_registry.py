@@ -25,48 +25,82 @@ import shutil
 import struct
 import sys
 import threading
+import time
 from typing import Any
 
 
 _FONT_EXTS = (".ttf", ".otf", ".ttc")
+_CORE_ARABIC_CPS = (0x0627, 0x0628, 0x0633, 0x0645)  # Alef, Beh, Seen, Meem
+_WEIGHT_WORDS_PAT = (
+    r"extra\s*light|ultra\s*light|semi\s*light|semi\s*bold|demi\s*bold|"
+    r"extra\s*bold|ultra\s*bold|extra\s*black|ultra\s*black|hair\s*line|"
+    r"regular|normal|medium|semibold|demibold|extrabold|ultrabold|extralight|ultralight|"
+    r"bold|italic|oblique|light|thin|black|heavy|condensed|narrow|book|(?<!new\s)(?<!new)roman|plain"
+)
+# Strip standalone weight tokens, CamelCase-attached suffixes (AlexandriaBold, DINNextLTArabicMedium),
+# and lowercase-attached trailing weight chains (helveticaboldoblique) without mangling base family names.
 _WEIGHT_STRIP_RE = re.compile(
-    r"\b(extra\s*light|ultra\s*light|semi\s*bold|demi\s*bold|extra\s*bold|ultra\s*bold|"
-    r"regular|normal|medium|bold|italic|oblique|light|thin|black|heavy|condensed|narrow|book|roman|plain)\b",
-    re.IGNORECASE,
+    rf"(?:"
+    rf"\b(?i:{_WEIGHT_WORDS_PAT})\b"
+    rf"|(?<=[a-z0-9])(?=[A-Z])(?i:{_WEIGHT_WORDS_PAT})(?=\b|[A-Z]|(?i:mt|ps)?$)"
+    rf"|(?<=[a-zA-Z0-9])(?i:(?:{_WEIGHT_WORDS_PAT})(?:[\s_-]*(?:bold|italic|oblique|condensed|narrow|mt|ps))*)$"
+    rf")"
 )
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]")
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[\s_\-,]+")
 
-# Standard PostScript / PDF base font aliases -> real Windows system families
+# Standard PostScript / PDF / Arabic design font aliases -> installed Windows or bundled equivalents
 _KNOWN_ALIASES: dict[str, str] = {
     "helvetica": "Arial",
     "helveticaneue": "Arial",
     "nimbussans": "Arial",
     "nimbussanl": "Arial",
+    "liberationsans": "Arial",
     "arialmt": "Arial",
     "arialunicode": "Arial",
     "arialunicodems": "Arial",
     "times": "Times New Roman",
     "timesroman": "Times New Roman",
+    "timesnewroman": "Times New Roman",
     "timesnewromanps": "Times New Roman",
     "timesnewromanpsmt": "Times New Roman",
     "nimbusroman": "Times New Roman",
     "nimbusromno9l": "Times New Roman",
+    "liberationserif": "Times New Roman",
     "courier": "Courier New",
+    "couriernew": "Courier New",
     "couriernewps": "Courier New",
     "couriernewpsmt": "Courier New",
     "nimbusmono": "Courier New",
     "nimbusmonl": "Courier New",
+    "consolas": "Consolas",
+    "menlo": "Consolas",
+    "monaco": "Consolas",
+    "sfmono": "Consolas",
+    "liberationmono": "Consolas",
     "calibri": "Calibri",
     "cambria": "Cambria",
     "georgia": "Georgia",
+    "garamond": "Georgia",
+    "ebgaramond": "Georgia",
+    "agaramondpro": "Georgia",
+    "adobegaramondpro": "Georgia",
+    "palatino": "Georgia",
+    "minionpro": "Georgia",
     "verdana": "Verdana",
     "trebuchetms": "Trebuchet MS",
     "trebuchet": "Trebuchet MS",
     "comicsansms": "Comic Sans MS",
     "comicsans": "Comic Sans MS",
-    "consolas": "Consolas",
     "segoeui": "Segoe UI",
+    "myriadpro": "Segoe UI",
     "tahoma": "Tahoma",
+    "sfpro": "Inter",
+    "sfprodisplay": "Inter",
+    "sfprotext": "Inter",
+    "avenir": "Inter",
+    "avenirnext": "Inter",
+    "proximanova": "Inter",
     "traditionalarabic": "Traditional Arabic",
     "simplifiedarabic": "Simplified Arabic",
     "sakkalmajalla": "Sakkal Majalla",
@@ -74,19 +108,84 @@ _KNOWN_ALIASES: dict[str, str] = {
     "arabictypesetting": "Arabic Typesetting",
     "dubai": "Dubai",
     "geezapro": "Alexandria",
-    "sfpro": "Inter",
-    "sfprodisplay": "Inter",
-    "sfprotext": "Inter",
     "sfarabic": "Alexandria",
+    "dinnextltarabic": "IBM Plex Sans Arabic",
+    "dinnextarabic": "IBM Plex Sans Arabic",
+    "gesstwo": "Alexandria",
+    "gesstext": "Alexandria",
+    "bahijthesansarabic": "IBM Plex Sans Arabic",
+    "thesansarabic": "IBM Plex Sans Arabic",
+    "frutigerltarabic": "Almarai",
+    "frutigerarabic": "Almarai",
+    "helveticaneueltarabic": "IBM Plex Sans Arabic",
+    "helveticaarabic": "IBM Plex Sans Arabic",
+    "sstarabic": "Alexandria",
+    "29ltbukra": "Alexandria",
+    "bukra": "Alexandria",
+    "adobearabic": "Amiri",
+    "somar": "Alexandria",
+    "somarsans": "Alexandria",
+    "lamasans": "Alexandria",
+    "kohinoorarabic": "Almarai",
 }
 
+_SIG_CHECK_TTL = 5.0
 _LOCK = threading.RLock()
 _INDEX_CACHE: dict[str, Any] | None = None
-_INDEX_DIR_SIG: tuple[tuple[str, int, int], ...] | None = None
+_INDEX_DIR_SIG: tuple[tuple[str, int], ...] | None = None
+_LAST_SIG_CHECK_TS: float = 0.0
+_RESOLVE_CACHE: dict[tuple[str, bool, bool, bool], dict[str, Any]] = {}
 
 
 def _norm(text: str) -> str:
     return _NON_ALNUM_RE.sub("", (text or "").lower())
+
+
+def _split_tokens(text: str) -> list[str]:
+    return [tok for tok in (_norm(p) for p in _CAMEL_SPLIT_RE.split(text or "")) if tok]
+
+
+def _strip_weight_suffixes(text: str) -> str:
+    cleaned = re.sub(r"[-_]+", " ", text or "")
+    for _ in range(3):
+        nxt = _WEIGHT_STRIP_RE.sub(" ", cleaned)
+        nxt = re.sub(r"\s{2,}", " ", nxt).strip()
+        if nxt == cleaned:
+            break
+        cleaned = nxt
+    return cleaned
+
+
+def _infer_weight_and_style(clean_raw: str, is_bold: bool, is_italic: bool) -> tuple[bool, bool, int | None]:
+    low = (clean_raw or "").lower()
+    compact = _norm(clean_raw)
+    explicit_weight: int | None = None
+    if any(k in compact for k in ("extrablack", "ultrablack", "black", "heavy")):
+        explicit_weight = 900
+        is_bold = True
+    elif any(k in compact for k in ("extrabold", "ultrabold")):
+        explicit_weight = 800
+        is_bold = True
+    elif any(k in compact for k in ("semibold", "demibold")):
+        explicit_weight = 600
+        is_bold = True
+    elif "bold" in compact:
+        explicit_weight = 700
+        is_bold = True
+    elif "medium" in compact:
+        explicit_weight = 500
+    elif any(k in compact for k in ("extralight", "ultralight")):
+        explicit_weight = 200
+    elif any(k in compact for k in ("semilight", "light")):
+        explicit_weight = 300
+    elif any(k in compact for k in ("thin", "hairline")):
+        explicit_weight = 100
+    elif any(k in low for k in ("regular", "normal", "plain")):
+        explicit_weight = 400
+
+    if any(k in compact for k in ("italic", "oblique")):
+        is_italic = True
+    return is_bold, is_italic, explicit_weight
 
 
 def _bundled_fonts_dir() -> str | None:
@@ -140,21 +239,99 @@ def _cache_file_path() -> str:
     return os.path.join(appdata, "CIPHER_Drop", "font_index_v1.json")
 
 
-def _compute_dirs_signature(dirs: list[str]) -> tuple[tuple[str, int, int], ...]:
-    sig: list[tuple[str, int, int]] = []
+def _compute_dirs_signature(dirs: list[str]) -> tuple[tuple[str, int], ...]:
+    sig: list[tuple[str, int]] = []
     for d in dirs:
         try:
-            st = os.stat(d)
-            # Cheap count of font files in directory
-            cnt = 0
-            with os.scandir(d) as it:
-                for ent in it:
-                    if ent.name.lower().endswith(_FONT_EXTS):
-                        cnt += 1
-            sig.append((d.lower(), int(st.st_mtime_ns), cnt))
+            sig.append((d.lower(), int(os.stat(d).st_mtime_ns)))
         except OSError:
             continue
     return tuple(sig)
+
+
+def _cmap_fmt4_gid(data: bytes, sub_off: int, cp: int) -> int:
+    n = len(data)
+    if sub_off + 14 > n:
+        return 0
+    seg_x2 = struct.unpack_from(">H", data, sub_off + 6)[0]
+    seg_count = seg_x2 // 2
+    end_arr = sub_off + 14
+    start_arr = end_arr + seg_x2 + 2
+    delta_arr = start_arr + seg_x2
+    range_arr = delta_arr + seg_x2
+    if range_arr + seg_x2 > n:
+        return 0
+    lo, hi = 0, seg_count - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        ec = struct.unpack_from(">H", data, end_arr + mid * 2)[0]
+        if ec < cp:
+            lo = mid + 1
+            continue
+        sc = struct.unpack_from(">H", data, start_arr + mid * 2)[0]
+        if cp < sc:
+            hi = mid - 1
+            continue
+        id_delta = struct.unpack_from(">h", data, delta_arr + mid * 2)[0]
+        id_range_off = struct.unpack_from(">H", data, range_arr + mid * 2)[0]
+        if id_range_off == 0:
+            return (cp + id_delta) & 0xFFFF
+        gid_pos = (range_arr + mid * 2) + id_range_off + (cp - sc) * 2
+        if gid_pos + 2 > n:
+            return 0
+        raw_gid = struct.unpack_from(">H", data, gid_pos)[0]
+        return ((raw_gid + id_delta) & 0xFFFF) if raw_gid != 0 else 0
+    return 0
+
+
+def _cmap_fmt12_gid(data: bytes, sub_off: int, cp: int) -> int:
+    n = len(data)
+    if sub_off + 16 > n:
+        return 0
+    num_groups = struct.unpack_from(">I", data, sub_off + 12)[0]
+    groups_base = sub_off + 16
+    if groups_base + num_groups * 12 > n:
+        num_groups = max(0, (n - groups_base) // 12)
+    lo, hi = 0, num_groups - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        sc, ec, start_gid = struct.unpack_from(">III", data, groups_base + mid * 12)
+        if ec < cp:
+            lo = mid + 1
+        elif cp < sc:
+            hi = mid - 1
+        else:
+            return start_gid + (cp - sc)
+    return 0
+
+
+def _cmap_supports_arabic(data: bytes, c_off: int, c_len: int) -> bool | None:
+    """Return True/False if a Unicode Format 4 or 12 cmap subtable was inspected, or None if unavailable."""
+    n = len(data)
+    if c_len < 4 or c_off + 4 > n:
+        return None
+    _cver, n_sub = struct.unpack_from(">HH", data, c_off)
+    parsed_unicode_sub = False
+    for i in range(min(n_sub, 32)):
+        sp = c_off + 4 + i * 8
+        if sp + 8 > c_off + c_len or sp + 8 > n:
+            break
+        p_id, e_id, sub_rel = struct.unpack_from(">HHI", data, sp)
+        if not ((p_id == 3 and e_id in (1, 10)) or p_id == 0):
+            continue
+        sub_off = c_off + sub_rel
+        if sub_off + 2 > n:
+            continue
+        cfmt = struct.unpack_from(">H", data, sub_off)[0]
+        if cfmt == 4:
+            parsed_unicode_sub = True
+            if all(_cmap_fmt4_gid(data, sub_off, cp) != 0 for cp in _CORE_ARABIC_CPS):
+                return True
+        elif cfmt == 12:
+            parsed_unicode_sub = True
+            if all(_cmap_fmt12_gid(data, sub_off, cp) != 0 for cp in _CORE_ARABIC_CPS):
+                return True
+    return False if parsed_unicode_sub else None
 
 
 # ── Pure-Python OpenType / TrueType (`name`, `OS/2`, `cmap`) Parser ──────────
@@ -268,40 +445,12 @@ def _parse_sfnt_face(data: bytes, offset: int = 0) -> dict[str, Any] | None:
     if any(k in sub_low for k in ("italic", "oblique")):
         is_italic = True
 
-    # 3. If OS/2 didn't advertise Arabic range bit (some designer Arabic TTFs forget to set OS/2 bits!),
-    #    check `cmap` format 4 table directly for Arabic Alef (U+0627) & Beh (U+0628)!
-    if not supports_arabic and b"cmap" in tables:
+    # 3. Authoritative `cmap` Format 4 & 12 check for non-zero glyph IDs on core Arabic letters
+    if b"cmap" in tables:
         c_off, c_len = tables[b"cmap"]
-        if c_len >= 4:
-            _cver, n_sub = struct.unpack_from(">HH", data, c_off)
-            for i in range(min(n_sub, 16)):
-                sp = c_off + 4 + i * 8
-                if sp + 8 > c_off + c_len:
-                    break
-                p_id, e_id, sub_rel = struct.unpack_from(">HHI", data, sp)
-                if not ((p_id == 3 and e_id in (1, 10)) or p_id == 0):
-                    continue
-                sub_off = c_off + sub_rel
-                if sub_off + 14 > n:
-                    continue
-                cfmt = struct.unpack_from(">H", data, sub_off)[0]
-                if cfmt == 4:
-                    seg_x2 = struct.unpack_from(">H", data, sub_off + 6)[0]
-                    seg_count = seg_x2 // 2
-                    end_arr = sub_off + 14
-                    start_arr = end_arr + seg_x2 + 2
-                    if start_arr + seg_x2 <= n:
-                        # Binary/linear check for U+0627 (Arabic Letter Alef)
-                        for s_i in range(seg_count):
-                            ec = struct.unpack_from(">H", data, end_arr + s_i * 2)[0]
-                            if ec < 0x0627:
-                                continue
-                            sc = struct.unpack_from(">H", data, start_arr + s_i * 2)[0]
-                            if sc <= 0x0627 <= ec:
-                                supports_arabic = True
-                            break
-                if supports_arabic:
-                    break
+        cmap_ar = _cmap_supports_arabic(data, c_off, c_len)
+        if cmap_ar is not None:
+            supports_arabic = cmap_ar
 
     return {
         "family": family,
@@ -451,14 +600,13 @@ def _read_registry_font_names() -> dict[str, str]:
                         idx += 1
                         clean = re.sub(r"\s*\([^)]*\)\s*", " ", str(val_name))
                         clean = re.sub(r"\.(ttf|otf|ttc)$", "", clean, flags=re.IGNORECASE)
-                        clean = clean.replace("&", " ")
-                        fam = _WEIGHT_STRIP_RE.sub(" ", clean)
-                        fam = re.sub(r"[-_]+", " ", fam)
-                        fam = re.sub(r"\s{2,}", " ", fam).strip()
-                        if fam:
-                            n = _norm(fam)
-                            if n and n not in mapping:
-                                mapping[n] = fam
+                        for part in clean.split("&"):
+                            fam = _strip_weight_suffixes(part)
+                            fam = re.sub(r"\s{2,}", " ", fam).strip()
+                            if fam:
+                                n = _norm(fam)
+                                if n and n not in mapping:
+                                    mapping[n] = fam
                     except OSError:
                         break
                 winreg.CloseKey(key)
@@ -476,7 +624,7 @@ def _load_disk_cache() -> dict[str, dict[str, Any]]:
     try:
         with open(p, "r", encoding="utf-8") as fh:
             obj = json.load(fh)
-        if isinstance(obj, dict) and obj.get("version") == 1 and isinstance(obj.get("files"), dict):
+        if isinstance(obj, dict) and obj.get("version") == 2 and isinstance(obj.get("files"), dict):
             return obj["files"]
     except Exception:
         pass
@@ -489,17 +637,19 @@ def _save_disk_cache(files_map: dict[str, dict[str, Any]]) -> None:
         os.makedirs(os.path.dirname(p), exist_ok=True)
         tmp_p = p + ".tmp"
         with open(tmp_p, "w", encoding="utf-8") as fh:
-            json.dump({"version": 1, "files": files_map}, fh, ensure_ascii=False)
+            json.dump({"version": 2, "files": files_map}, fh, ensure_ascii=False)
         os.replace(tmp_p, p)
     except Exception:
         pass
 
 
 def invalidate_font_cache() -> None:
-    global _INDEX_CACHE, _INDEX_DIR_SIG
+    global _INDEX_CACHE, _INDEX_DIR_SIG, _LAST_SIG_CHECK_TS
     with _LOCK:
         _INDEX_CACHE = None
         _INDEX_DIR_SIG = None
+        _LAST_SIG_CHECK_TS = 0.0
+        _RESOLVE_CACHE.clear()
 
 
 def _build_live_font_index() -> dict[str, Any]:
@@ -613,15 +763,20 @@ def _build_live_font_index() -> dict[str, Any]:
 
 
 def get_font_index() -> dict[str, Any]:
-    """Return live font index, automatically refreshing if any Windows Fonts folder was modified!"""
-    global _INDEX_CACHE, _INDEX_DIR_SIG
-    dirs = _system_font_dirs()
-    sig = _compute_dirs_signature(dirs)
+    """Return live font index, re-checking directory mtimes at most once every 5 seconds."""
+    global _INDEX_CACHE, _INDEX_DIR_SIG, _LAST_SIG_CHECK_TS
+    now = time.monotonic()
     with _LOCK:
+        if _INDEX_CACHE is not None and (now - _LAST_SIG_CHECK_TS) < _SIG_CHECK_TTL:
+            return _INDEX_CACHE
+        dirs = _system_font_dirs()
+        sig = _compute_dirs_signature(dirs)
+        _LAST_SIG_CHECK_TS = now
         if _INDEX_CACHE is not None and _INDEX_DIR_SIG == sig:
             return _INDEX_CACHE
         _INDEX_CACHE = _build_live_font_index()
         _INDEX_DIR_SIG = sig
+        _RESOLVE_CACHE.clear()
         return _INDEX_CACHE
 
 
@@ -650,41 +805,85 @@ def _pick_best_face(
     is_bold: bool = False,
     is_italic: bool = False,
     prefer_ttf_otf: bool = True,
+    target_weight: int | None = None,
 ) -> dict[str, Any] | None:
     if not faces:
         return None
+    w_target = int(target_weight) if target_weight is not None else (700 if is_bold else 400)
 
     def _score(fc: dict[str, Any]) -> tuple[int, int, int, int]:
-        # Higher is better
         bold_match = 1 if bool(fc.get("is_bold")) == bool(is_bold) else 0
         ital_match = 1 if bool(fc.get("is_italic")) == bool(is_italic) else 0
-        # Prefer standalone .ttf/.otf over .ttc for PyMuPDF embedding
         p = str(fc.get("path") or "").lower()
         single_file = 1 if (not prefer_ttf_otf or p.endswith((".ttf", ".otf"))) else 0
-        # Prefer standard 400 (regular) or 700 (bold) weight over UltraLight/Black
-        target_w = 700 if is_bold else 400
-        w_dist = -abs(int(fc.get("weight") or 400) - target_w)
-        return (bold_match, ital_match, single_file, w_dist)
+        w_dist = -abs(int(fc.get("weight") or 400) - w_target)
+        return (bold_match, ital_match, w_dist, single_file)
 
     return max(faces, key=_score)
+
+
+def _pick_office_family(best: dict[str, Any] | None, fallback_family: str) -> str:
+    if not best:
+        return fallback_family
+    fam = best.get("family") or fallback_family
+    leg = best.get("legacy_family") or fam
+    w = int(best.get("weight") or 400)
+    # Word/PowerPoint OOXML only toggles 400/700 via <w:b/>; other weights require NameID 1
+    if w not in (400, 700) and leg and leg != fam:
+        return leg
+    return fam
 
 
 def _family_supports_arabic(faces: list[dict[str, Any]]) -> bool:
     return any(bool(fc.get("supports_arabic")) for fc in faces)
 
 
-def pick_best_fallback_font(is_arabic: bool = False) -> str:
-    """Pick the cleanest installed geometric font on THIS PC (respecting Arabic glyph support & tight line-height)."""
+def _classify_font_style(raw_font: str, is_arabic: bool) -> str:
+    compact = _norm(raw_font)
+    if is_arabic:
+        if any(k in compact for k in ("kufi", "koufi", "kufy", "reem")):
+            return "arabic_kufi"
+        if any(
+            k in compact
+            for k in (
+                "naskh", "neskh", "amiri", "serif", "traditional", "simplified",
+                "andalus", "typesetting", "majalla", "adobearabic", "scheherazade",
+                "lateef", "markazi", "thuluth", "ruqaa", "uthman", "hafs", "lotus", "yakout",
+            )
+        ):
+            return "arabic_naskh"
+        return "arabic_sans"
+    if any(k in compact for k in ("mono", "consolas", "courier", "code", "menlo", "monaco", "inconsolata", "fixed", "terminal")):
+        return "latin_mono"
+    if "sans" not in compact and any(
+        k in compact
+        for k in (
+            "serif", "times", "georgia", "cambria", "garamond", "palatino",
+            "baskerville", "minion", "playfair", "merriweather", "lora",
+            "caslon", "bodoni", "didot", "century", "rockwell", "slab",
+        )
+    ):
+        return "latin_serif"
+    return "latin_sans"
+
+
+_STYLE_FALLBACK_PREFS: dict[str, tuple[str, ...]] = {
+    "arabic_naskh": ("Amiri", "Noto Naskh Arabic", "Traditional Arabic", "Alexandria", "Segoe UI", "Arial"),
+    "arabic_kufi": ("Noto Kufi Arabic", "Reem Kufi", "Alexandria", "Almarai", "Segoe UI", "Arial"),
+    "arabic_sans": ("Alexandria", "Almarai", "IBM Plex Sans Arabic", "Readex Pro", "Rubik", "Segoe UI", "Dubai", "Cairo", "Tahoma", "Arial"),
+    "latin_serif": ("Cambria", "Georgia", "Times New Roman", "Playfair Display", "Arial"),
+    "latin_mono": ("Consolas", "Courier New", "Segoe UI", "Arial"),
+    "latin_sans": ("Inter", "Segoe UI", "Calibri", "Alexandria", "Almarai", "Arial"),
+}
+
+
+def pick_best_fallback_font(is_arabic: bool = False, style_hint: str | None = None) -> str:
+    """Pick the cleanest installed font on THIS PC matching script and style (respecting Arabic glyphs & line-height)."""
     idx = get_font_index()
     families = idx["families"]
     by_family = idx["by_family"]
-    # Prefer Alexandria / Almarai / Readex Pro / Rubik (natural line-height 1.13x–1.25x)
-    # ahead of Cairo (1.89x WinAscent+WinDescent that overflows tight Word boxes).
-    prefs = (
-        ("Alexandria", "Almarai", "Readex Pro", "Rubik", "Segoe UI", "Dubai", "Cairo", "Tahoma", "Arial")
-        if is_arabic
-        else ("Inter", "Alexandria", "Almarai", "Segoe UI", "Calibri", "Arial")
-    )
+    key = style_hint if style_hint in _STYLE_FALLBACK_PREFS else ("arabic_sans" if is_arabic else "latin_sans")
+    prefs = _STYLE_FALLBACK_PREFS[key]
     for fam in prefs:
         n = _norm(fam)
         if n in families:
@@ -704,35 +903,60 @@ def resolve_font_spec(
 
     Returns:
         {
-          "family": str,          # Exact Windows family name (Word / PowerPoint / Excel)
+          "family": str,          # Exact Windows typographic family name (NameID 16)
+          "office_family": str,   # Weight-specific Office family (NameID 1 for Light/Medium/SemiBold/ExtraBold/Black)
           "ps_name": str,         # Exact PostScript name (Illustrator JSX)
           "file_path": str,       # Exact .ttf/.otf path on disk (PyMuPDF @font-face embedding)
           "matched_system": bool, # True if resolved to an actual matching system/bundled font
           "supports_arabic": bool,
         }
     """
+    cache_key = (raw_font or "", bool(is_arabic), bool(is_bold), bool(is_italic))
     idx = get_font_index()
+    with _LOCK:
+        cached = _RESOLVE_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
     by_ps = idx["by_ps"]
     by_full = idx["by_full"]
     by_family = idx["by_family"]
     families = idx["families"]
 
     raw = (raw_font or "").strip()
-    # Strip PDF subset prefix like "ABCDEE+DINNextLTArabic-Bold"
     clean_raw = raw.split("+")[-1].strip() if "+" in raw else raw
-    low_all = clean_raw.lower()
-    if any(k in low_all for k in ("bold", "black", "heavy", "semibold", "demibold")):
-        is_bold = True
-    if any(k in low_all for k in ("italic", "oblique")):
-        is_italic = True
-    need_arabic = bool(is_arabic or any(k in low_all for k in ("arab", "abdo", "kufi", "naskh", "hijaz", "amiri", "cairo", "tajawal", "almarai", "alexandria", "shamel", "majalla", "dubai", "vazirmatn")))
+    is_bold, is_italic, explicit_weight = _infer_weight_and_style(clean_raw, bool(is_bold), bool(is_italic))
+    n_clean_compact = _norm(clean_raw)
+    need_arabic = bool(
+        is_arabic
+        or any(
+            k in n_clean_compact
+            for k in (
+                "arab", "abdo", "kufi", "koufi", "naskh", "neskh", "hijaz", "amiri",
+                "cairo", "tajawal", "almarai", "alexandria", "shamel", "majalla",
+                "dubai", "vazirmatn", "gess", "bahij", "bukra", "somar", "lamasans",
+                "kohinoor", "messiri", "changa", "readex", "andalus", "geeza", "sstarabic",
+                "thuluth", "ruqaa", "diwani", "scheherazade", "lateef", "markazi",
+            )
+        )
+    )
 
-    def _from_face(fc: dict[str, Any], matched: bool = True) -> dict[str, Any]:
+    def _finish(res: dict[str, Any]) -> dict[str, Any]:
+        with _LOCK:
+            _RESOLVE_CACHE[cache_key] = dict(res)
+        return res
+
+    def _from_face(fc: dict[str, Any], matched: bool = True, exact_face: bool = False) -> dict[str, Any]:
         fam = fc["family"]
         fam_faces = by_family.get(_norm(fam)) or [fc]
-        best = _pick_best_face(fam_faces, is_bold=is_bold, is_italic=is_italic) or fc
+        if exact_face and bool(fc.get("is_bold")) == bool(is_bold) and bool(fc.get("is_italic")) == bool(is_italic):
+            w_t = int(fc.get("weight") or 400)
+        else:
+            w_t = explicit_weight
+        best = _pick_best_face(fam_faces, is_bold=is_bold, is_italic=is_italic, target_weight=w_t) or fc
         return {
             "family": fam,
+            "office_family": _pick_office_family(best, fam),
             "ps_name": best.get("ps_name") or fc.get("ps_name") or "",
             "file_path": best.get("path") or fc.get("path") or "",
             "matched_system": matched,
@@ -744,18 +968,22 @@ def resolve_font_spec(
         if fam_faces:
             if need_arabic and not _family_supports_arabic(fam_faces):
                 return None
-            best = _pick_best_face(fam_faces, is_bold=is_bold, is_italic=is_italic)
+            best = _pick_best_face(fam_faces, is_bold=is_bold, is_italic=is_italic, target_weight=explicit_weight)
             if best:
+                fam = best["family"]
                 return {
-                    "family": best["family"],
+                    "family": fam,
+                    "office_family": _pick_office_family(best, fam),
                     "ps_name": best.get("ps_name") or "",
                     "file_path": best.get("path") or "",
                     "matched_system": matched,
                     "supports_arabic": bool(best.get("supports_arabic")),
                 }
         if n_key in families:
+            fam = families[n_key]
             return {
-                "family": families[n_key],
+                "family": fam,
+                "office_family": fam,
                 "ps_name": "",
                 "file_path": "",
                 "matched_system": matched,
@@ -764,82 +992,107 @@ def resolve_font_spec(
         return None
 
     if clean_raw:
-        n_full = _norm(clean_raw)
+        n_full = n_clean_compact
         base = re.split(r"[-,_]", clean_raw)[0].strip()
         n_base = _norm(base)
-        stripped_fam = _WEIGHT_STRIP_RE.sub(" ", re.sub(r"[-_]+", " ", clean_raw)).strip()
+        stripped_fam = _strip_weight_suffixes(clean_raw)
         n_stripped = _norm(stripped_fam)
 
-        # 1. Exact PostScript Name match (e.g. "DINNextLTArabic-Bold", "Alexandria-Regular", "ArialMT")
+        # 1. Exact PostScript Name match
         if n_full in by_ps:
             fc = by_ps[n_full]
             if not need_arabic or fc.get("supports_arabic"):
-                return _from_face(fc, matched=True)
+                return _finish(_from_face(fc, matched=True, exact_face=True))
 
-        # 2. Exact Full Name match (e.g. "DIN Next LT Arabic Bold")
+        # 2. Exact Full Name match
         if n_full in by_full:
             fc = by_full[n_full]
             if not need_arabic or fc.get("supports_arabic"):
-                return _from_face(fc, matched=True)
+                return _finish(_from_face(fc, matched=True, exact_face=True))
 
-        # 3. Exact Family Name match (base or weight-stripped) across ALL installed Windows System + Bundled fonts!
+        # 3. Exact Family Name match (base, stripped, or full)
         for cand_k in (n_base, n_stripped, n_full):
             if cand_k:
                 hit = _from_family_key(cand_k, matched=True)
                 if hit:
-                    return hit
+                    return _finish(hit)
 
-        # 4. Known PDF/macOS/Linux -> Windows font aliases (Helvetica -> Arial, Times -> Times New Roman, etc.)
+        # 4. Known PDF / macOS / Arabic design font aliases (only accept installed targets)
         for cand_k in (n_base, n_stripped, n_full):
             if cand_k in _KNOWN_ALIASES:
                 alias_fam = _KNOWN_ALIASES[cand_k]
                 alias_k = _norm(alias_fam)
                 hit = _from_family_key(alias_k, matched=True)
                 if hit:
-                    return hit
-                # Only fall back to alias string if it wasn't rejected for lacking Arabic glyph support
-                if not (need_arabic and alias_k in by_family and not _family_supports_arabic(by_family[alias_k])):
-                    return {
-                        "family": alias_fam,
-                        "ps_name": "",
-                        "file_path": "",
-                        "matched_system": True,
-                        "supports_arabic": need_arabic,
-                    }
+                    return _finish(hit)
 
-        # 5. Substring/prefix match against ALL installed system families (handles 'GESSTwoMedium' -> 'GE SS Two',
-        #    'AbdoMaster' -> 'Abdo Master', 'IBMPlexSansArabic' -> 'IBM Plex Sans Arabic', etc.)
-        for probe in (n_stripped, n_base):
-            if len(probe) < 4:
+        # 5. Token-aware closest-length prefix/overlap match (min length 5; prevents 'arial' -> 'arialroundedmtbold')
+        for probe_text in (stripped_fam, base):
+            probe_norm = _norm(probe_text)
+            if len(probe_norm) < 5:
                 continue
-            # Prefer longest matching system family prefix
+            p_tokens = _split_tokens(probe_text)
+            p_set = set(p_tokens)
             best_key = ""
-            for k_norm in families:
-                if len(k_norm) < 4:
+            best_score: tuple[int, int, float, int, int, int] | None = None
+
+            for k_norm, fam_disp in families.items():
+                if len(k_norm) < 5:
                     continue
-                if k_norm.startswith(probe) or probe.startswith(k_norm):
-                    # Verify Arabic support if Arabic text
-                    if need_arabic and k_norm in by_family and not _family_supports_arabic(by_family[k_norm]):
-                        continue
-                    if len(k_norm) > len(best_key):
-                        best_key = k_norm
+                if need_arabic and k_norm in by_family and not _family_supports_arabic(by_family[k_norm]):
+                    continue
+                f_tokens = _split_tokens(fam_disp)
+                f_set = set(f_tokens)
+                is_prefix = k_norm.startswith(probe_norm) or probe_norm.startswith(k_norm)
+                shared = p_set & f_set
+                tok_subset = bool(p_set and f_set and (p_set <= f_set or f_set <= p_set))
+                if not is_prefix and not (tok_subset and sum(len(t) for t in shared) >= 5):
+                    continue
+
+                len_diff = abs(len(k_norm) - len(probe_norm))
+                # Guard against matching a short single-token name onto a long distinct variant family
+                if k_norm.startswith(probe_norm) and len_diff > max(8, len(probe_norm)) and len(shared) < 2:
+                    continue
+                tok_boundary = 1 if (
+                    (p_tokens and f_tokens and (f_tokens[: len(p_tokens)] == p_tokens or p_tokens[: len(f_tokens)] == f_tokens))
+                    or tok_subset
+                ) else 0
+                if is_prefix and not tok_boundary and len_diff > 4:
+                    continue
+                jaccard = len(shared) / float(max(1, len(p_set | f_set)))
+                score = (
+                    1 if k_norm == probe_norm else 0,
+                    tok_boundary,
+                    jaccard,
+                    -len_diff,
+                    -abs(len(f_tokens) - len(p_tokens)),
+                    1 if k_norm in by_family else 0,
+                )
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_key = k_norm
+
             if best_key:
                 hit = _from_family_key(best_key, matched=True)
                 if hit:
-                    return hit
+                    return _finish(hit)
 
-    # 6. Fallback to best installed geometric font on THIS PC (never returns an uninstalled ghost font!)
-    fb_fam = pick_best_fallback_font(is_arabic=need_arabic)
+    # 6. Style-aware fallback to best installed font on THIS PC
+    style_hint = _classify_font_style(clean_raw, need_arabic)
+    fb_fam = pick_best_fallback_font(is_arabic=need_arabic, style_hint=style_hint)
     hit = _from_family_key(_norm(fb_fam), matched=False)
     if hit:
-        return hit
-    return {
-        "family": fb_fam,
-        "ps_name": "",
-        "file_path": "",
-        "matched_system": False,
-        "supports_arabic": need_arabic,
-    }
+        return _finish(hit)
+    return _finish(
+        {
+            "family": fb_fam,
+            "office_family": fb_fam,
+            "ps_name": "",
+            "file_path": "",
+            "matched_system": False,
+            "supports_arabic": need_arabic,
+        }
+    )
 
 
 def resolve_font_family(raw_font: str, is_arabic: bool = False) -> str:

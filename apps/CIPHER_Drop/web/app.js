@@ -3,6 +3,7 @@
 let appState = null;
 let dragDepth = 0;
 let toastTimer = null;
+let booted = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -174,11 +175,19 @@ function renderState(state) {
 
   resList.querySelectorAll("[data-copy]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const r = await window.pywebview.api.copy_files([btn.dataset.copy]);
+      const cardRes = (appState?.results || []).find((x) => x.path === btn.dataset.copy);
+      const pathsToCopy = (cardRes && cardRes.output_paths && cardRes.output_paths.length)
+        ? cardRes.output_paths
+        : [btn.dataset.copy];
+      const r = await window.pywebview.api.copy_files(pathsToCopy);
       if (r && r.ok) {
         const orig = btn.textContent;
         btn.textContent = "✓ تم النسخ!";
-        showToast("تم نسخ الملف — الصقه مباشرة بـ Ctrl+V في أي تطبيق!");
+        showToast(
+          pathsToCopy.length > 1
+            ? `تم نسخ ${pathsToCopy.length} ملفات — الصقها مباشرة بـ Ctrl+V!`
+            : "تم نسخ الملف — الصقه مباشرة بـ Ctrl+V في أي تطبيق!"
+        );
         setTimeout(() => (btn.textContent = orig), 1600);
       } else {
         showToast((r && r.error) || "تعذر نسخ الملف", true);
@@ -242,7 +251,8 @@ window.onCipherDropComplete = (payload) => {
   if (created.length > 0 && errors.length === 0) {
     showToast(`✓ تم تحويل ${created.length} ملف بنجاح وحفظه بجانب الأصل`);
   } else if (errors.length > 0) {
-    showToast(`تنبيه: ${errors[0]}`, true);
+    const extra = errors.length > 1 ? ` (+${errors.length - 1} أخطاء أخرى)` : "";
+    showToast(`تنبيه: ${errors[0]}${extra}`, true);
   }
 };
 
@@ -287,6 +297,9 @@ function setupDragAndDrop() {
     if (window.pywebview && window.pywebview.api) {
       const next = await window.pywebview.api.consume_dropped_files();
       renderState(next);
+      if (next && next.ignored_count > 0) {
+        showToast(`تم تجاهل ${next.ignored_count} ملف بصيغة غير مدعومة`, true);
+      }
     }
   });
   document.addEventListener("dragend", () => {
@@ -314,10 +327,21 @@ function setupControls() {
     });
   }
 
-  $("drop-zone").addEventListener("click", async () => {
+  const dz = $("drop-zone");
+  const openPicker = async () => {
     if (!window.pywebview) return;
     const next = await window.pywebview.api.pick_files();
     renderState(next);
+    if (next && next.ignored_count > 0) {
+      showToast(`تم تجاهل ${next.ignored_count} ملف بصيغة غير مدعومة`, true);
+    }
+  };
+  dz.addEventListener("click", openPicker);
+  dz.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openPicker();
+    }
   });
 
   $("btn-clear-shelf").addEventListener("click", async () => {
@@ -363,12 +387,6 @@ function setupControls() {
     });
   }
 
-  if ($("btn-quit")) {
-    $("btn-quit").addEventListener("click", () => {
-      window.pywebview.api.hide_to_tray();
-    });
-  }
-
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !appState?.busy && window.pywebview && window.pywebview.api) {
       window.pywebview.api.hide_to_tray();
@@ -389,6 +407,8 @@ function setupControls() {
 }
 
 async function boot() {
+  if (booted) return;
+  booted = true;
   setupDragAndDrop();
   setupControls();
   if (window.pywebview && window.pywebview.api) {

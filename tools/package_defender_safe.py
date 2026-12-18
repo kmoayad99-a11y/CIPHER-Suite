@@ -66,10 +66,11 @@ APPS = [
         "roots": [
             "pywebview", "PyMuPDF", "pillow", "python-docx", "openpyxl",
             "python-pptx", "pdf2docx", "pystray", "pywin32", "lxml", "numpy",
+            "vtracer", "fonttools",
             "pythonnet", "clr-loader",
         ],
         "register_pdf": False,
-        "import_check": "import webview, pymupdf, PIL, docx, openpyxl, pptx, pdf2docx, pystray, win32gui, api; print('OK_DROP')",
+        "import_check": "import webview, pymupdf, PIL, docx, openpyxl, pptx, pdf2docx, pystray, win32gui, vtracer, fontTools, api; print('OK_DROP')",
     },
 ]
 

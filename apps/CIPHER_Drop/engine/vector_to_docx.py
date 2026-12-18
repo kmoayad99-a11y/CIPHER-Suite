@@ -15,13 +15,21 @@ Builds TRUE NATIVE EDITABLE Microsoft Word OOXML objects (NEVER flat full-page s
 
 from __future__ import annotations
 
+from collections import Counter
 import io
+import math
 import os
+import re
+import shutil
+import subprocess
+import sys
 import tempfile
+import threading
 from typing import Any
 
 import pymupdf
 from lxml import etree
+from PIL import Image
 
 from .arabic_ocr import (
     has_arabic,
@@ -29,8 +37,9 @@ from .arabic_ocr import (
     render_page_design_only_image,
     sanitize_xml_text,
 )
+from .font_registry import resolve_font_spec
+from .image_to_editable import build_tight_text_erase_mask, inpaint_text_regions
 from .vector_to_pptx import (
-    _clean_font_name,
     _compute_items_bounds,
     _extract_image_stream,
     _extract_inline_graphic_stream,
@@ -77,8 +86,6 @@ def _suppress_word_pdf_warning() -> None:
 def _word_com_pdf_to_docx(pdf_path: str, out_docx: str, timeout_s: float = 25.0) -> bool:
     """Use installed Microsoft Word's native PDF Reflow engine for clean Unicode PDFs, with strict timeout."""
     _suppress_word_pdf_warning()
-    import subprocess
-    import sys
 
     worker_code = (
         "import os, sys, pythoncom, win32com.client\n"
@@ -104,52 +111,79 @@ def _word_com_pdf_to_docx(pdf_path: str, out_docx: str, timeout_s: float = 25.0)
         "    pythoncom.CoUninitialize()\n"
     )
     try:
-        import pythoncom
-        import win32com.client
+        with tempfile.TemporaryDirectory(prefix="cdrop_wcom_") as td:
+            # Copy without NTFS Alternate Data Streams so Mark-of-the-Web never triggers Protected View stalls
+            tmp_pdf = os.path.join(td, "input.pdf")
+            shutil.copyfile(pdf_path, tmp_pdf)
 
-        if not getattr(sys, "frozen", False):
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.run(
-                [sys.executable, "-c", worker_code, pdf_path, out_docx],
-                capture_output=True,
-                timeout=timeout_s,
-                creationflags=flags,
-            )
-            return proc.returncode == 0 and os.path.isfile(out_docx) and os.path.getsize(out_docx) > 1024
+            if not getattr(sys, "frozen", False):
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", worker_code, tmp_pdf, out_docx],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    creationflags=flags,
+                )
+                try:
+                    proc.communicate(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.communicate(timeout=3.0)
+                    except Exception:
+                        pass
+                    return False
+                return proc.returncode == 0 and os.path.isfile(out_docx) and os.path.getsize(out_docx) > 1024
 
-        pythoncom.CoInitialize()
-        word = None
-        doc = None
-        try:
-            word = win32com.client.DispatchEx("Word.Application")
-            word.Visible = False
-            word.DisplayAlerts = 0
-            try:
-                word.AutomationSecurity = 3
-            except Exception:
-                pass
-            doc = word.Documents.Open(
-                os.path.abspath(pdf_path),
-                ConfirmConversions=False,
-                ReadOnly=True,
-                AddToRecentFiles=False,
-                NoEncodingDialog=True,
-            )
-            os.makedirs(os.path.dirname(os.path.abspath(out_docx)), exist_ok=True)
-            doc.SaveAs2(os.path.abspath(out_docx), FileFormat=16)
-            return os.path.isfile(out_docx) and os.path.getsize(out_docx) > 1024
-        finally:
-            if doc is not None:
+            ok_flag = False
+
+            def _frozen_com_worker() -> None:
+                nonlocal ok_flag
+                import pythoncom
+                import win32com.client
+
+                pythoncom.CoInitialize()
+                word = None
+                doc = None
                 try:
-                    doc.Close(False)
+                    word = win32com.client.DispatchEx("Word.Application")
+                    word.Visible = False
+                    word.DisplayAlerts = 0
+                    try:
+                        word.AutomationSecurity = 3
+                    except Exception:
+                        pass
+                    doc = word.Documents.Open(
+                        os.path.abspath(tmp_pdf),
+                        ConfirmConversions=False,
+                        ReadOnly=True,
+                        AddToRecentFiles=False,
+                        NoEncodingDialog=True,
+                    )
+                    os.makedirs(os.path.dirname(os.path.abspath(out_docx)), exist_ok=True)
+                    doc.SaveAs2(os.path.abspath(out_docx), FileFormat=16)
+                    ok_flag = os.path.isfile(out_docx) and os.path.getsize(out_docx) > 1024
                 except Exception:
-                    pass
-            if word is not None:
-                try:
-                    word.Quit(False)
-                except Exception:
-                    pass
-            pythoncom.CoUninitialize()
+                    ok_flag = False
+                finally:
+                    if doc is not None:
+                        try:
+                            doc.Close(False)
+                        except Exception:
+                            pass
+                    if word is not None:
+                        try:
+                            word.Quit(False)
+                        except Exception:
+                            pass
+                    pythoncom.CoUninitialize()
+
+            t = threading.Thread(target=_frozen_com_worker, daemon=True)
+            t.start()
+            t.join(timeout=timeout_s)
+            if t.is_alive():
+                return False
+            return ok_flag
     except Exception:
         return False
 
@@ -186,12 +220,7 @@ def _pdf_has_broken_cmap(pdf_path: str) -> bool:
 def _pdf_needs_native_engine(pdf_path: str, src_ext: str = ".pdf") -> bool:
     """Decide when to use our 100% Native Editable Word Engine (<wps:wsp><a:custGeom> + <w:tbl> + TextBoxes).
 
-    Returns True for BOTH Arabic AND English:
-    - Any vector design source (.ai / .eps / .svg)
-    - Any broken-CMap PDF
-    - Any scanned / image-only PDF (triggers automatic ar-SA / en-US OCR into live editable text!)
-    - Any PDF with Arabic text (guarantees exact RTL alignment, fixed parentheses, installed fonts & RTL tables!)
-    - Any graphic / worksheet / form / table / hybrid image PDF (keeps shapes & tables 100% native editable!)
+    Only pure plain-English reflowable multi-page text reports with zero graphics/tables go to Word native reflow.
     """
     if src_ext in (".ai", ".eps", ".svg"):
         return True
@@ -199,18 +228,30 @@ def _pdf_needs_native_engine(pdf_path: str, src_ext: str = ".pdf") -> bool:
     try:
         if doc.page_count == 0:
             return False
-        for i in range(min(6, doc.page_count)):
+        if doc.page_count == 1:
+            return True
+        for i in range(min(10, doc.page_count)):
             page = doc[i]
             txt = page.get_text("text") or ""
+            if not txt.strip():
+                return True
             if is_garbled_text(txt) or has_arabic(txt):
                 return True
-            # Scanned / image-only page OR hybrid page with embedded images (could contain raster tables / logos / worksheets!)
             if page.get_image_info(xrefs=False):
                 return True
-            # Graphic/design/worksheet/table page with vector shapes/cards/grid lines
             drawings = page.get_drawings() or []
             if len(drawings) >= 4:
                 return True
+            for d in drawings:
+                r = d.get("rect")
+                if r and r.width > 14.0 and r.height > 14.0:
+                    return True
+            try:
+                tf = page.find_tables()
+                if tf and tf.tables:
+                    return True
+            except Exception:
+                pass
         return False
     finally:
         doc.close()
@@ -239,9 +280,14 @@ def _make_anchored_picture_drawing(
     z_height: int,
     behind: bool = False,
     name_prefix: str = "Picture",
+    src_rect: tuple[int, int, int, int] | None = None,
 ) -> etree._Element:
     """Build an independent movable Word <w:drawing><wp:anchor><pic:pic> at exact page coordinates."""
     behind_str = "1" if behind else "0"
+    src_rect_xml = ""
+    if src_rect and any(v > 0 for v in src_rect):
+        sl, st, sr, sb = (max(0, min(99999, int(v))) for v in src_rect)
+        src_rect_xml = f'<a:srcRect l="{sl}" t="{st}" r="{sr}" b="{sb}"/>'
     xml = f"""
     <w:drawing xmlns:w="{_NS_W}" xmlns:wp="{_NS_WP}" xmlns:a="{_NS_A}" xmlns:pic="{_NS_PIC}" xmlns:r="{_NS_R}">
       <wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{z_height}"
@@ -265,6 +311,7 @@ def _make_anchored_picture_drawing(
               </pic:nvPicPr>
               <pic:blipFill>
                 <a:blip r:embed="{r_id}"/>
+                {src_rect_xml}
                 <a:stretch><a:fillRect/></a:stretch>
               </pic:blipFill>
               <pic:spPr>
@@ -283,11 +330,30 @@ def _make_anchored_picture_drawing(
     return etree.fromstring(xml.encode("utf-8"))
 
 
+def _dash_preset_from_pdf(dashes: Any, stroke_w: float) -> str | None:
+    if not dashes or not isinstance(dashes, str):
+        return None
+    m = re.search(r"\[([^\]]*)\]", dashes)
+    if not m:
+        return None
+    nums = [float(x) for x in re.findall(r"[-+]?\d*\.?\d+", m.group(1))]
+    if not nums:
+        return None
+    if len(nums) >= 4:
+        return "dashDot"
+    if nums[0] <= max(1.5, stroke_w * 1.4):
+        return "dot"
+    if len(nums) >= 2 and nums[1] >= nums[0] * 1.5:
+        return "sysDash"
+    return "dash"
+
+
 def _make_native_vector_shape_drawing(
     drawing: dict[str, Any],
     page_rect: pymupdf.Rect,
     docpr_id: int,
     z_height: int,
+    page_scale: float = 1.0,
 ) -> etree._Element | None:
     """Build a TRUE 100% NATIVE EDITABLE Word DrawingML Vector Shape (<wps:wsp><a:custGeom>) from a PDF path!"""
     if drawing.get("type") == "clip":
@@ -295,7 +361,11 @@ def _make_native_vector_shape_drawing(
 
     rect = drawing.get("rect")
     items = drawing.get("items") or []
-    if not rect or not items or not rect.intersects(page_rect):
+    eff_clip = drawing.get("_active_clip")
+    eff_clip = (pymupdf.Rect(eff_clip) & page_rect) if eff_clip is not None else pymupdf.Rect(page_rect)
+    if eff_clip.is_empty or eff_clip.width < 0.3 or eff_clip.height < 0.3:
+        return None
+    if not rect or not items or not pymupdf.Rect(rect).intersects(eff_clip):
         return None
 
     dtype = str(drawing.get("type") or "")
@@ -306,23 +376,30 @@ def _make_native_vector_shape_drawing(
     stroke_hex = _rgb_tuple_to_hex(drawing.get("color")) if has_stroke_flag else None
     fill_op = float(drawing.get("fill_opacity") if drawing.get("fill_opacity") is not None else 1.0)
     stroke_op = float(drawing.get("stroke_opacity") if drawing.get("stroke_opacity") is not None else 1.0)
-    stroke_w = float(drawing.get("width") or 0.0)
+    raw_w = drawing.get("width")
+    stroke_w = float(raw_w) if raw_w is not None else 0.0
+    if has_stroke_flag and stroke_hex and stroke_w <= 0.0:
+        # PDF hairline stroke (width == 0) renders as thin visible stroke
+        stroke_w = 0.35
 
     if (not fill_hex or fill_op <= 0.01) and (not stroke_hex or stroke_w <= 0.0 or stroke_op <= 0.01):
         return None
 
     if len(items) == 1 and items[0][0] == "re":
-        clipped = items[0][1] & page_rect
+        orient = items[0][2] if len(items[0]) > 2 else 1
+        clipped = pymupdf.Rect(items[0][1]) & eff_clip
         if clipped.is_empty or clipped.width < 0.3 or clipped.height < 0.3:
             return None
-        items = [("re", clipped)]
+        items = [("re", clipped, orient)]
         x0, y0, x1, y1 = float(clipped.x0), float(clipped.y0), float(clipped.x1), float(clipped.y1)
     else:
         scissor = drawing.get("scissor")
-        px0, py0, px1, py1 = float(page_rect.x0), float(page_rect.y0), float(page_rect.x1), float(page_rect.y1)
+        px0, py0, px1, py1 = float(eff_clip.x0), float(eff_clip.y0), float(eff_clip.x1), float(eff_clip.y1)
         x0, y0, x1, y1 = _compute_items_bounds(items, rect)
+        if not pymupdf.Rect(x0, y0, x1, y1).intersects(eff_clip):
+            return None
         max_overflow = max(max(0.0, px0 - x0), max(0.0, x1 - px1), max(0.0, py0 - y0), max(0.0, y1 - py1))
-        if max_overflow > max(28.0, 0.08 * min(page_rect.width, page_rect.height)):
+        if max_overflow > max(28.0, 0.08 * min(eff_clip.width, eff_clip.height)):
             if scissor is not None and (scissor.width < (x1 - x0) * 0.92 or scissor.height < (y1 - y0) * 0.92):
                 return None
             if (not fill_hex) and max_overflow > 0.40 * min(page_rect.width, page_rect.height):
@@ -379,9 +456,15 @@ def _make_native_vector_shape_drawing(
             cmd_count += 1
         elif op == "re":
             r = item[1]
+            orient = item[2] if len(item) > 2 else 1
             mv = etree.SubElement(path_el, f"{{{_NS_A}}}moveTo")
             etree.SubElement(mv, f"{{{_NS_A}}}pt", x=tx(r.x0), y=ty(r.y0))
-            for (rx, ry) in ((r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)):
+            pts = (
+                ((r.x0, r.y1), (r.x1, r.y1), (r.x1, r.y0))
+                if orient == -1
+                else ((r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1))
+            )
+            for (rx, ry) in pts:
                 ln = etree.SubElement(path_el, f"{{{_NS_A}}}lnTo")
                 etree.SubElement(ln, f"{{{_NS_A}}}pt", x=tx(rx), y=ty(ry))
             etree.SubElement(path_el, f"{{{_NS_A}}}close")
@@ -414,10 +497,10 @@ def _make_native_vector_shape_drawing(
         if len(path_el) > 0 and path_el[-1].tag != f"{{{_NS_A}}}close":
             etree.SubElement(path_el, f"{{{_NS_A}}}close")
 
-    x_emu = int(round((x0 - float(page_rect.x0)) * EMU_PER_PT))
-    y_emu = int(round((y0 - float(page_rect.y0)) * EMU_PER_PT))
-    w_emu = max(1270, int(round(bw * EMU_PER_PT)))
-    h_emu = max(1270, int(round(bh * EMU_PER_PT)))
+    x_emu = int(round((x0 - float(page_rect.x0)) * page_scale * EMU_PER_PT))
+    y_emu = int(round((y0 - float(page_rect.y0)) * page_scale * EMU_PER_PT))
+    w_emu = max(1270, int(round(bw * page_scale * EMU_PER_PT)))
+    h_emu = max(1270, int(round(bh * page_scale * EMU_PER_PT)))
 
     # Keep full-page background fill strictly behindDoc="1" so it doesn't fight foreground selections,
     # while every border, badge, card, curve & diamond is foreground-clickable (below text & tables)!
@@ -454,13 +537,26 @@ def _make_native_vector_shape_drawing(
             etree.SubElement(sp_pr, f"{{{_NS_A}}}noFill")
 
         if stroke_hex and stroke_w > 0.0 and stroke_op > 0.01:
-            ln_emu = max(3175, int(round(stroke_w * EMU_PER_PT)))
-            ln_el = etree.SubElement(sp_pr, f"{{{_NS_A}}}ln", w=str(ln_emu))
+            ln_emu = max(3175, int(round(stroke_w * page_scale * EMU_PER_PT)))
+            lc_raw = drawing.get("lineCap")
+            lc_idx = int(lc_raw[0]) if isinstance(lc_raw, (tuple, list)) and lc_raw else (int(lc_raw) if lc_raw is not None else 1)
+            cap_attr = {0: "flat", 1: "rnd", 2: "sq"}.get(lc_idx, "rnd")
+            ln_el = etree.SubElement(sp_pr, f"{{{_NS_A}}}ln", w=str(ln_emu), cap=cap_attr)
             lf = etree.SubElement(ln_el, f"{{{_NS_A}}}solidFill")
             srgb_l = etree.SubElement(lf, f"{{{_NS_A}}}srgbClr", val=stroke_hex)
             if stroke_op < 0.995:
                 etree.SubElement(srgb_l, f"{{{_NS_A}}}alpha", val=str(int(round(stroke_op * 100000))))
-            etree.SubElement(ln_el, f"{{{_NS_A}}}round")
+            dash_prst = _dash_preset_from_pdf(drawing.get("dashes"), stroke_w)
+            if dash_prst:
+                etree.SubElement(ln_el, f"{{{_NS_A}}}prstDash", val=dash_prst)
+            lj_raw = drawing.get("lineJoin")
+            lj_idx = int(round(float(lj_raw))) if lj_raw is not None else 1
+            if lj_idx == 0:
+                etree.SubElement(ln_el, f"{{{_NS_A}}}miter", lim="800000")
+            elif lj_idx == 2:
+                etree.SubElement(ln_el, f"{{{_NS_A}}}bevel")
+            else:
+                etree.SubElement(ln_el, f"{{{_NS_A}}}round")
         else:
             ln_el = etree.SubElement(sp_pr, f"{{{_NS_A}}}ln")
             etree.SubElement(ln_el, f"{{{_NS_A}}}noFill")
@@ -484,19 +580,17 @@ def _detect_real_tables(page: pymupdf.Page, drawings: list[dict[str, Any]]) -> l
         n_cols = int(getattr(tbl, "col_count", 0) or 0)
         if n_rows < 2 or n_cols < 2:
             continue
-        # Reject full-page decorative borders (e.g. outer page border + footer bars)
-        if tb.width > pr.width * 0.88 and tb.height > pr.height * 0.86:
-            continue
-        if tb.width < 60.0 or tb.height < 40.0:
-            continue
-
-        # Check genuine cell grid density
         total_slots = n_rows * n_cols
         valid_cells = sum(1 for row in tbl.rows for c in row.cells if c is not None)
+        # Allow genuine full-page timetables/spreadsheets (>=3x3, >=6 cells); reject 1x1/hollow outer page borders
+        if tb.width > pr.width * 0.88 and tb.height > pr.height * 0.86:
+            if not (n_rows >= 3 and n_cols >= 3 and valid_cells >= 6):
+                continue
+        if tb.width < 60.0 or tb.height < 40.0:
+            continue
         if valid_cells < max(4, int(total_slots * 0.55)):
             continue
 
-        # Collect exact grid X and Y lines from PyMuPDF table cells + inner vector lines
         xs: list[float] = [float(tb.x0), float(tb.x1)]
         ys: list[float] = [float(tb.y0), float(tb.y1)]
         for row in tbl.rows:
@@ -509,18 +603,45 @@ def _detect_real_tables(page: pymupdf.Page, drawings: list[dict[str, Any]]) -> l
 
         col_xs = _cluster_coords(xs, tol=4.5)
         row_ys = _cluster_coords(ys, tol=4.5)
-        # Drop razor-thin accidental sliver cols/rows (< 8pt)
         col_xs = [col_xs[0]] + [x for i, x in enumerate(col_xs[1:], 1) if (x - col_xs[i - 1]) >= 8.0]
         row_ys = [row_ys[0]] + [y for i, y in enumerate(row_ys[1:], 1) if (y - row_ys[i - 1]) >= 8.0]
         if len(col_xs) < 3 or len(row_ys) < 3:
             continue
 
-        # Collect vector drawings inside or forming the table (border lines, header fills, cell fills)
+        R = len(row_ys) - 1
+        C = len(col_xs) - 1
+
+        def _covers_any_cell_bg(fr: pymupdf.Rect) -> bool:
+            for r_i in range(R):
+                ry0, ry1 = row_ys[r_i], row_ys[r_i + 1]
+                if fr.y1 <= ry0 or fr.y0 >= ry1:
+                    continue
+                ch_r = max(1.0, ry1 - ry0)
+                if fr.height < ch_r * 0.65:
+                    continue
+                for c_i in range(C):
+                    cx0, cx1 = col_xs[c_i], col_xs[c_i + 1]
+                    if fr.x1 <= cx0 or fr.x0 >= cx1:
+                        continue
+                    cw_c = max(1.0, cx1 - cx0)
+                    if fr.width < cw_c * 0.65:
+                        continue
+                    inter = fr & pymupdf.Rect(cx0, ry0, cx1, ry1)
+                    if not inter.is_empty and (inter.width * inter.height) / (cw_c * ch_r) >= 0.65:
+                        return True
+            return False
+
+        def _on_grid_y(y_val: float) -> bool:
+            return any(abs(y_val - gy) <= 5.5 for gy in row_ys)
+
+        def _on_grid_x(x_val: float) -> bool:
+            return any(abs(x_val - gx) <= 5.5 for gx in col_xs)
+
         tab_draw_indices: set[int] = set()
-        h_segs: list[tuple[float, float, float]] = []  # (y, x0, x1)
-        v_segs: list[tuple[float, float, float]] = []  # (x, y0, y1)
+        h_segs: list[tuple[float, float, float]] = []
+        v_segs: list[tuple[float, float, float]] = []
         fill_rects: list[tuple[pymupdf.Rect, str]] = []
-        border_hex = "C89B2B"
+        border_counts: Counter[str] = Counter()
         border_pt = 1.0
         outer_border_pt = 1.5
 
@@ -528,90 +649,183 @@ def _detect_real_tables(page: pymupdf.Page, drawings: list[dict[str, Any]]) -> l
         for di, d in enumerate(drawings):
             if d.get("type") == "clip":
                 continue
-            r = d.get("rect")
-            if not r:
+            r_raw = d.get("rect")
+            if not r_raw:
                 continue
-            # Drawing belongs to this table if it sits strictly inside tb_exp
-            if r.x0 >= tb_exp.x0 and r.y0 >= tb_exp.y0 and r.x1 <= tb_exp.x1 and r.y1 <= tb_exp.y1:
+            r = pymupdf.Rect(r_raw)
+            if not (r.x0 >= tb_exp.x0 and r.y0 >= tb_exp.y0 and r.x1 <= tb_exp.x1 and r.y1 <= tb_exp.y1):
+                continue
+
+            dtype = str(d.get("type") or "")
+            has_fill = ("f" in dtype) if dtype else (d.get("fill") is not None)
+            has_stroke = ("s" in dtype) if dtype else (d.get("color") is not None)
+            fhex = _rgb_tuple_to_hex(d.get("fill")) if has_fill else None
+            shex = _rgb_tuple_to_hex(d.get("color")) if has_stroke else None
+            raw_sw = d.get("width")
+            sw = float(raw_sw) if raw_sw is not None else 1.0
+            if has_stroke and shex and sw <= 0.0:
+                sw = 0.5
+
+            is_bg_fill = bool(fhex and _covers_any_cell_bg(r))
+            if is_bg_fill and fhex:
+                fill_rects.append((r, fhex))
+
+            local_h: list[tuple[float, float, float]] = []
+            local_v: list[tuple[float, float, float]] = []
+            for it in d.get("items") or []:
+                op = it[0]
+                if op == "l":
+                    p1, p2 = it[1], it[2]
+                    if abs(p1.y - p2.y) <= 2.0 and abs(p2.x - p1.x) >= 12.0:
+                        ym = (p1.y + p2.y) * 0.5
+                        if _on_grid_y(ym) or abs(p2.x - p1.x) >= tb.width * 0.25:
+                            local_h.append((ym, min(p1.x, p2.x), max(p1.x, p2.x)))
+                    elif abs(p1.x - p2.x) <= 2.0 and abs(p2.y - p1.y) >= 12.0:
+                        xm = (p1.x + p2.x) * 0.5
+                        if _on_grid_x(xm) or abs(p2.y - p1.y) >= tb.height * 0.25:
+                            local_v.append((xm, min(p1.y, p2.y), max(p1.y, p2.y)))
+                elif op == "re":
+                    rr = pymupdf.Rect(it[1])
+                    if (_on_grid_y(rr.y0) and _on_grid_y(rr.y1)) or (_on_grid_x(rr.x0) and _on_grid_x(rr.x1)) or is_bg_fill:
+                        local_h.append((rr.y0, rr.x0, rr.x1))
+                        local_h.append((rr.y1, rr.x0, rr.x1))
+                        local_v.append((rr.x0, rr.y0, rr.y1))
+                        local_v.append((rr.x1, rr.y0, rr.y1))
+
+            if has_stroke and r.height <= 3.5 and r.width >= 12.0 and (_on_grid_y((r.y0 + r.y1) * 0.5) or r.width >= tb.width * 0.25):
+                local_h.append(((r.y0 + r.y1) * 0.5, r.x0, r.x1))
+            if has_stroke and r.width <= 3.5 and r.height >= 12.0 and (_on_grid_x((r.x0 + r.x1) * 0.5) or r.height >= tb.height * 0.25):
+                local_v.append(((r.x0 + r.x1) * 0.5, r.y0, r.y1))
+
+            if is_bg_fill and fhex and r.height >= 16.0 and r.width >= tb.width * 0.6:
+                local_h.append((r.y0, r.x0, r.x1))
+                local_h.append((r.y1, r.x0, r.x1))
+
+            is_table_stroke = bool(has_stroke and shex and (local_h or local_v))
+            if is_table_stroke and shex:
+                border_counts[shex] += len(local_h) + len(local_v)
+                if r.width > tb.width * 0.9 and r.height > tb.height * 0.9:
+                    outer_border_pt = max(1.0, min(3.0, sw))
+                elif r.height <= 3.0 or r.width <= 3.0:
+                    border_pt = max(0.75, min(2.0, sw))
+
+            # Keep small interior icons/checkboxes (not grid borders, not >=65% cell fills) visible!
+            if is_bg_fill or is_table_stroke or (local_h or local_v):
                 tab_draw_indices.add(di)
-                dtype = str(d.get("type") or "")
-                has_fill = ("f" in dtype) if dtype else (d.get("fill") is not None)
-                has_stroke = ("s" in dtype) if dtype else (d.get("color") is not None)
-                fhex = _rgb_tuple_to_hex(d.get("fill")) if has_fill else None
-                shex = _rgb_tuple_to_hex(d.get("color")) if has_stroke else None
-                sw = float(d.get("width") or 1.0)
-                if fhex and r.width > 12.0 and r.height > 10.0:
-                    fill_rects.append((r, fhex))
-                if shex:
-                    border_hex = shex
-                    if r.width > tb.width * 0.9 and r.height > tb.height * 0.9:
-                        outer_border_pt = max(1.0, min(3.0, sw))
-                    elif r.height <= 3.0 or r.width <= 3.0:
-                        border_pt = max(0.75, min(2.0, sw))
-                # Extract horizontal & vertical line segments from items
-                for it in d.get("items") or []:
-                    op = it[0]
-                    if op == "l":
-                        p1, p2 = it[1], it[2]
-                        if abs(p1.y - p2.y) <= 2.0 and abs(p2.x - p1.x) >= 12.0:
-                            h_segs.append(((p1.y + p2.y) * 0.5, min(p1.x, p2.x), max(p1.x, p2.x)))
-                        elif abs(p1.x - p2.x) <= 2.0 and abs(p2.y - p1.y) >= 12.0:
-                            v_segs.append(((p1.x + p2.x) * 0.5, min(p1.y, p2.y), max(p1.y, p2.y)))
-                    elif op == "re":
-                        rr = it[1]
-                        h_segs.append((rr.y0, rr.x0, rr.x1))
-                        h_segs.append((rr.y1, rr.x0, rr.x1))
-                        v_segs.append((rr.x0, rr.y0, rr.y1))
-                        v_segs.append((rr.x1, rr.y0, rr.y1))
-                # Also record stroke-only thin horizontal/vertical rects
-                if has_stroke and r.height <= 3.5 and r.width >= 12.0:
-                    h_segs.append(((r.y0 + r.y1) * 0.5, r.x0, r.x1))
-                if has_stroke and r.width <= 3.5 and r.height >= 12.0:
-                    v_segs.append(((r.x0 + r.x1) * 0.5, r.y0, r.y1))
-                # Filled header rect's bottom edge is also a real row divider!
-                if fhex and r.height >= 16.0 and r.width >= tb.width * 0.6:
-                    h_segs.append((r.y0, r.x0, r.x1))
-                    h_segs.append((r.y1, r.x0, r.x1))
+                h_segs.extend(local_h)
+                v_segs.extend(local_v)
 
-        # Verify whether this table is a clean buildable native Word table (no embedded images inside table body)
-        R = len(row_ys) - 1
-        C = len(col_xs) - 1
+        border_hex: str | None = border_counts.most_common(1)[0][0] if border_counts else None
 
-        # Determine cell fills (center point inside fill_rects, last painter wins)
+        # Cell background fills: require >= 65% area coverage AND reject small icons/checkboxes (< 65% cell W/H)
         cell_fills: list[list[str | None]] = [[None for _ in range(C)] for _ in range(R)]
         for r_i in range(R):
-            cy = (row_ys[r_i] + row_ys[r_i + 1]) * 0.5
-            for c_i in range(C):
-                cx = (col_xs[c_i] + col_xs[c_i + 1]) * 0.5
-                for fr, fhex in fill_rects:
-                    if fr.x0 - 1.0 <= cx <= fr.x1 + 1.0 and fr.y0 - 1.0 <= cy <= fr.y1 + 1.0:
-                        cell_fills[r_i][c_i] = fhex
-
-        # Detect vertical merges (vMerge) directly from missing horizontal divider segments!
-        # vmerge[r][c]: None (normal), "restart" (top of merged run), "continue" (merged into row above)
-        vmerge: list[list[str | None]] = [[None for _ in range(C)] for _ in range(R)]
-        if h_segs:
+            ry0, ry1 = row_ys[r_i], row_ys[r_i + 1]
+            cell_h = max(1.0, ry1 - ry0)
             for c_i in range(C):
                 cx0, cx1 = col_xs[c_i], col_xs[c_i + 1]
-                cw_c = max(1.0, cx1 - cx0)
-                for r_i in range(1, R):
-                    y_bound = row_ys[r_i]
-                    # Different fill color across boundary ALWAYS splits rows (never merge header into body)
-                    if cell_fills[r_i][c_i] != cell_fills[r_i - 1][c_i]:
+                cell_w = max(1.0, cx1 - cx0)
+                cell_rect = pymupdf.Rect(cx0, ry0, cx1, ry1)
+                cell_area = cell_w * cell_h
+                for fr, fhex in fill_rects:
+                    if fr.width < cell_w * 0.65 or fr.height < cell_h * 0.65:
                         continue
-                    has_div = False
-                    for sy, sx0, sx1 in h_segs:
-                        if abs(sy - y_bound) <= 4.5:
-                            ov = min(cx1, sx1) - max(cx0, sx0)
-                            if ov >= cw_c * 0.50:
-                                has_div = True
-                                break
-                    if not has_div:
-                        if vmerge[r_i - 1][c_i] is None:
-                            vmerge[r_i - 1][c_i] = "restart"
-                        vmerge[r_i][c_i] = "continue"
+                    inter = fr & cell_rect
+                    if not inter.is_empty and ((inter.width * inter.height) / cell_area) >= 0.65:
+                        cell_fills[r_i][c_i] = fhex
 
-        # Check if any embedded raster image sits inside the table -> if so, mark complex so we keep visual accuracy + per-cell textboxes
+        # Detect horizontal & vertical dividers per cell boundary
+        has_h_div: list[list[bool]] = [[True for _ in range(C)] for _ in range(R)]
+        if h_segs:
+            for r_i in range(1, R):
+                y_bound = row_ys[r_i]
+                row_has_any = False
+                for c_i in range(C):
+                    if cell_fills[r_i][c_i] != cell_fills[r_i - 1][c_i]:
+                        has_h_div[r_i][c_i] = True
+                        row_has_any = True
+                        continue
+                    cx0, cx1 = col_xs[c_i], col_xs[c_i + 1]
+                    cw_c = max(1.0, cx1 - cx0)
+                    div = False
+                    for sy, sx0, sx1 in h_segs:
+                        if abs(sy - y_bound) <= 4.5 and (min(cx1, sx1) - max(cx0, sx0)) >= cw_c * 0.50:
+                            div = True
+                            break
+                    has_h_div[r_i][c_i] = div
+                    if div:
+                        row_has_any = True
+                # If an entire row boundary lacks horizontal lines (e.g. booktabs body) and PyMuPDF found >=2 cells, keep row split
+                if not row_has_any and r_i < len(tbl.rows):
+                    if sum(1 for c in tbl.rows[r_i].cells if c is not None) >= 2:
+                        for c_i in range(C):
+                            has_h_div[r_i][c_i] = True
+
+        has_v_div: list[list[bool]] = [[True for _ in range(C)] for _ in range(R)]
+        if v_segs:
+            for c_i in range(1, C):
+                x_bound = col_xs[c_i]
+                col_has_any = False
+                for r_i in range(R):
+                    if cell_fills[r_i][c_i] != cell_fills[r_i][c_i - 1]:
+                        has_v_div[r_i][c_i] = True
+                        col_has_any = True
+                        continue
+                    ry0, ry1 = row_ys[r_i], row_ys[r_i + 1]
+                    rh_r = max(1.0, ry1 - ry0)
+                    div = False
+                    for sx, sy0, sy1 in v_segs:
+                        if abs(sx - x_bound) <= 4.5 and (min(ry1, sy1) - max(ry0, sy0)) >= rh_r * 0.50:
+                            div = True
+                            break
+                    has_v_div[r_i][c_i] = div
+                    if div:
+                        col_has_any = True
+                if not col_has_any:
+                    for r_i in range(R):
+                        has_v_div[r_i][c_i] = True
+
+        # Build mutually-consistent rectangular merges -> vmerge, hmerge, merged_cells
+        covered = [[False for _ in range(C)] for _ in range(R)]
+        vmerge: list[list[str | None]] = [[None for _ in range(C)] for _ in range(R)]
+        hmerge: list[list[int]] = [[1 for _ in range(C)] for _ in range(R)]
+        merged_cells: list[tuple[int, int, int, int]] = []
+
+        for r_i in range(R):
+            for c_i in range(C):
+                if covered[r_i][c_i]:
+                    continue
+                c_end = c_i + 1
+                while c_end < C and (not covered[r_i][c_end]) and (not has_v_div[r_i][c_end]):
+                    if r_i > 0 and has_h_div[r_i][c_end] != has_h_div[r_i][c_i]:
+                        break
+                    c_end += 1
+                r_end = r_i + 1
+                while r_end < R:
+                    ok_row = True
+                    for cc in range(c_i, c_end):
+                        if covered[r_end][cc] or has_h_div[r_end][cc]:
+                            ok_row = False
+                            break
+                    if ok_row:
+                        for cc in range(c_i + 1, c_end):
+                            if has_v_div[r_end][cc]:
+                                ok_row = False
+                                break
+                    if not ok_row:
+                        break
+                    r_end += 1
+
+                r_span = r_end - r_i
+                c_span = c_end - c_i
+                merged_cells.append((r_i, c_i, r_span, c_span))
+                for rr in range(r_i, r_end):
+                    for cc in range(c_i, c_end):
+                        covered[rr][cc] = True
+                        hmerge[rr][cc] = c_span if cc == c_i else 0
+                        if r_span > 1:
+                            vmerge[rr][cc] = "restart" if rr == r_i else "continue"
+
         has_embedded_img = False
         for img_i in page.get_image_info(xrefs=True) or []:
             ib = img_i.get("bbox")
@@ -631,6 +845,8 @@ def _detect_real_tables(page: pymupdf.Page, drawings: list[dict[str, Any]]) -> l
                 "cols": C,
                 "cell_fills": cell_fills,
                 "vmerge": vmerge,
+                "hmerge": hmerge,
+                "merged_cells": merged_cells,
                 "border_hex": border_hex,
                 "border_pt": border_pt,
                 "outer_border_pt": outer_border_pt,
@@ -642,6 +858,10 @@ def _detect_real_tables(page: pymupdf.Page, drawings: list[dict[str, Any]]) -> l
     return found
 
 
+_BOLD_FONT_TOKENS = ("semibold", "demibold", "extrabold", "ultrabold", "black", "heavy", "bold")
+_LTR_RUN_SPLIT_RE = re.compile(r"([A-Za-z0-9]+(?:[\s./:@?&=+_-]+[A-Za-z0-9]+)*)")
+
+
 def _append_runs_to_word_p(
     p: etree._Element,
     ln: dict[str, Any],
@@ -650,6 +870,7 @@ def _append_runs_to_word_p(
     line_rule: str = "atLeast",
     force_color_hex: str | None = None,
     size_scale: float = 1.0,
+    bg_lum: float | None = None,
 ) -> None:
     """Populate a Word <w:p> with exact RTL BiDi direction, alignment, font, bold, color & size."""
     pPr = etree.SubElement(p, f"{{{_NS_W}}}pPr")
@@ -657,10 +878,11 @@ def _append_runs_to_word_p(
     is_rtl = has_arabic(full_line)
     if is_rtl:
         etree.SubElement(pPr, f"{{{_NS_W}}}bidi")
+    eff_line_rule = "atLeast" if is_rtl else line_rule
     sp_attrs = {f"{{{_NS_W}}}before": "0", f"{{{_NS_W}}}after": "0"}
     if line_twips is not None:
         sp_attrs[f"{{{_NS_W}}}line"] = str(line_twips)
-        sp_attrs[f"{{{_NS_W}}}lineRule"] = line_rule
+        sp_attrs[f"{{{_NS_W}}}lineRule"] = eff_line_rule
     etree.SubElement(pPr, f"{{{_NS_W}}}spacing", **sp_attrs)
     # In Word OOXML, when <w:bidi/> is present, w:jc="start" aligns to the visual RIGHT margin!
     if is_rtl:
@@ -673,49 +895,84 @@ def _append_runs_to_word_p(
         txt = sanitize_xml_text(str(sp.get("text") or ""))
         if not txt:
             continue
-        r = etree.SubElement(p, f"{{{_NS_W}}}r")
-        rPr = etree.SubElement(r, f"{{{_NS_W}}}rPr")
-        fname = _clean_font_name(str(sp.get("font") or ln["font"]), is_arabic=is_rtl)
-        etree.SubElement(
-            rPr,
-            f"{{{_NS_W}}}rFonts",
-            **{
-                f"{{{_NS_W}}}ascii": fname,
-                f"{{{_NS_W}}}hAnsi": fname,
-                f"{{{_NS_W}}}cs": fname,
-            },
-        )
+        raw_font = str(sp.get("font") or ln["font"] or "")
+        font_low = raw_font.lower()
         flags = int(sp.get("flags") or ln["flags"] or 0)
-        if flags & 16 or "bold" in str(sp.get("font", "")).lower():
-            etree.SubElement(rPr, f"{{{_NS_W}}}b")
-            etree.SubElement(rPr, f"{{{_NS_W}}}bCs")
-        if flags & 2 or "italic" in str(sp.get("font", "")).lower():
-            etree.SubElement(rPr, f"{{{_NS_W}}}i")
-            etree.SubElement(rPr, f"{{{_NS_W}}}iCs")
+        is_bold = bool(flags & 16) or any(tok in font_low for tok in _BOLD_FONT_TOKENS)
+        is_italic = bool(flags & 2) or ("italic" in font_low) or ("oblique" in font_low)
+
         if force_color_hex:
             hex_col = force_color_hex
         else:
             col_int = int(sp.get("color") if sp.get("color") is not None else ln["color"])
-            hex_col = f"{(col_int >> 16) & 0xFF:02X}{(col_int >> 8) & 0xFF:02X}{col_int & 0xFF:02X}"
-        etree.SubElement(rPr, f"{{{_NS_W}}}color", **{f"{{{_NS_W}}}val": hex_col})
+            rc = (col_int >> 16) & 0xFF
+            gc = (col_int >> 8) & 0xFF
+            bc = col_int & 0xFF
+            if bg_lum is not None:
+                text_lum = 0.299 * rc + 0.587 * gc + 0.114 * bc
+                if abs(text_lum - bg_lum) < 42.0:
+                    hex_col = "FFFFFF" if bg_lum < 128.0 else "1F1F1F"
+                else:
+                    hex_col = f"{rc:02X}{gc:02X}{bc:02X}"
+            else:
+                hex_col = f"{rc:02X}{gc:02X}{bc:02X}"
+
         size_factor = (0.90 if sp.get("_rescued") else 0.94) * size_scale
         sz_pt = max(6.0, min(140.0, float(sp.get("size") or ln["size"] or 12.0) * size_factor))
         half_pts = str(int(round(sz_pt * 2.0)))
-        etree.SubElement(rPr, f"{{{_NS_W}}}sz", **{f"{{{_NS_W}}}val": half_pts})
-        etree.SubElement(rPr, f"{{{_NS_W}}}szCs", **{f"{{{_NS_W}}}val": half_pts})
-        if is_rtl:
-            etree.SubElement(rPr, f"{{{_NS_W}}}rtl")
+
+        # Isolate embedded LTR phrases/dates/URLs inside Arabic spans so <w:rtl/> is never forced on English/numbers
+        if has_arabic(txt) and re.search(r"[A-Za-z0-9]", txt):
+            segments = [seg for seg in _LTR_RUN_SPLIT_RE.split(txt) if seg]
+        else:
+            segments = [txt]
+
+        for seg_txt in segments:
+            seg_has_ar = has_arabic(seg_txt)
+            seg_has_ltr = bool(re.search(r"[A-Za-z0-9]", seg_txt))
+            run_is_rtl = seg_has_ar or (is_rtl and not seg_has_ltr)
+
+            fspec = resolve_font_spec(
+                raw_font,
+                is_arabic=run_is_rtl,
+                is_bold=is_bold,
+                is_italic=is_italic,
+            )
+            fname = fspec["office_family"]
+
+            r = etree.SubElement(p, f"{{{_NS_W}}}r")
+            rPr = etree.SubElement(r, f"{{{_NS_W}}}rPr")
             etree.SubElement(
                 rPr,
-                f"{{{_NS_W}}}lang",
-                **{f"{{{_NS_W}}}val": "en-US", f"{{{_NS_W}}}bidi": "ar-SA"},
+                f"{{{_NS_W}}}rFonts",
+                **{
+                    f"{{{_NS_W}}}ascii": fname,
+                    f"{{{_NS_W}}}hAnsi": fname,
+                    f"{{{_NS_W}}}cs": fname,
+                },
             )
-        else:
-            etree.SubElement(rPr, f"{{{_NS_W}}}lang", **{f"{{{_NS_W}}}val": "en-US"})
+            if is_bold:
+                etree.SubElement(rPr, f"{{{_NS_W}}}b")
+                etree.SubElement(rPr, f"{{{_NS_W}}}bCs")
+            if is_italic:
+                etree.SubElement(rPr, f"{{{_NS_W}}}i")
+                etree.SubElement(rPr, f"{{{_NS_W}}}iCs")
+            etree.SubElement(rPr, f"{{{_NS_W}}}color", **{f"{{{_NS_W}}}val": hex_col})
+            etree.SubElement(rPr, f"{{{_NS_W}}}sz", **{f"{{{_NS_W}}}val": half_pts})
+            etree.SubElement(rPr, f"{{{_NS_W}}}szCs", **{f"{{{_NS_W}}}val": half_pts})
+            if run_is_rtl:
+                etree.SubElement(rPr, f"{{{_NS_W}}}rtl")
+                etree.SubElement(
+                    rPr,
+                    f"{{{_NS_W}}}lang",
+                    **{f"{{{_NS_W}}}val": "en-US", f"{{{_NS_W}}}bidi": "ar-SA"},
+                )
+            else:
+                etree.SubElement(rPr, f"{{{_NS_W}}}lang", **{f"{{{_NS_W}}}val": "en-US"})
 
-        t_el = etree.SubElement(r, f"{{{_NS_W}}}t")
-        t_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-        t_el.text = txt
+            t_el = etree.SubElement(r, f"{{{_NS_W}}}t")
+            t_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            t_el.text = seg_txt
 
 
 def _make_native_word_table_drawing(
@@ -724,12 +981,12 @@ def _make_native_word_table_drawing(
     page_rect: pymupdf.Rect,
     docpr_id: int,
     z_height: int,
+    page_scale: float = 1.0,
 ) -> etree._Element:
     """Build a TRUE 100% NATIVE EDITABLE Microsoft Word Table (<w:tbl>) anchored at exact page coordinates!
 
-    Uses RTL visual ordering (<w:bidiVisual/>) so Column 0 is the rightmost column, preserves exact column widths,
-    exact row heights, exact <w:vMerge> vertical merges, burgundy header shading, gold cell borders, and pre-formatted
-    ready-to-type Arabic RTL paragraphs in EVERY empty cell!
+    Uses RTL visual ordering (<w:bidiVisual/>) when Arabic-dominant, preserves exact column widths,
+    row heights, horizontal & vertical merges, cell shading, borders (or borderless), and ready-to-type cells!
     """
     tb: pymupdf.Rect = tinfo["bbox"]
     col_xs: list[float] = tinfo["col_xs"]
@@ -738,11 +995,10 @@ def _make_native_word_table_drawing(
     C: int = tinfo["cols"]
     cell_fills: list[list[str | None]] = tinfo["cell_fills"]
     vmerge: list[list[str | None]] = tinfo["vmerge"]
-    b_hex: str = tinfo["border_hex"]
-    b_sz = str(max(6, min(24, int(round(tinfo["border_pt"] * 8.0)))))
-    ob_sz = str(max(8, min(32, int(round(tinfo["outer_border_pt"] * 8.0)))))
+    b_hex: str | None = tinfo.get("border_hex")
+    b_sz = str(max(4, min(24, int(round(tinfo["border_pt"] * page_scale * 8.0)))))
+    ob_sz = str(max(6, min(32, int(round(tinfo["outer_border_pt"] * page_scale * 8.0)))))
 
-    # Detect whether this table is Arabic/Bilingual RTL or English/Latin LTR by character counts!
     _tbl_txt = " ".join(
         "".join(str(sp.get("text") or "") for sp in ln["spans"])
         for lns in cell_lines.values()
@@ -751,16 +1007,13 @@ def _make_native_word_table_drawing(
     _ar_n = sum(1 for ch in _tbl_txt if "\u0600" <= ch <= "\u06FF")
     _en_n = sum(1 for ch in _tbl_txt if "a" <= ch.lower() <= "z")
     table_is_rtl = (_ar_n >= 3) and (_ar_n >= 0.20 * max(1, _ar_n + _en_n))
-    # RTL table: rightmost PDF column -> Word Column 0 (<w:bidiVisual/>)
-    # LTR English table: leftmost PDF column -> Word Column 0 (natural LTR!)
     col_indices = list(range(C - 1, -1, -1)) if table_is_rtl else list(range(C))
-    col_widths_pt = [max(14.0, col_xs[ci + 1] - col_xs[ci]) for ci in col_indices]
+    col_widths_pt = [max(10.0, (col_xs[ci + 1] - col_xs[ci]) * page_scale) for ci in col_indices]
     col_widths_twips = [int(round(w * TWIPS_PER_PT)) for w in col_widths_pt]
     total_w_twips = sum(col_widths_twips)
 
-    # Precompute horizontal merge spans in the table's exact visual column order (RTL or LTR)!
     hmerge = tinfo.get("hmerge")
-    ord_hspan: dict[tuple[int, int], tuple[int, int]] = {}  # (r, start_pdf_col_in_order) -> (c_span, c_left_master)
+    ord_hspan: dict[tuple[int, int], tuple[int, int]] = {}
     ord_hskip: set[tuple[int, int]] = set()
     if hmerge:
         for r_i in range(R):
@@ -782,12 +1035,12 @@ def _make_native_word_table_drawing(
                 else:
                     c_i += 1
 
+    # Strict ECMA-376 CT_TblPr child order: bidiVisual -> tblW -> tblBorders -> tblLayout -> tblCellMar
     tbl = etree.Element(f"{{{_NS_W}}}tbl")
     tblPr = etree.SubElement(tbl, f"{{{_NS_W}}}tblPr")
     if table_is_rtl:
         etree.SubElement(tblPr, f"{{{_NS_W}}}bidiVisual")
     etree.SubElement(tblPr, f"{{{_NS_W}}}tblW", **{f"{{{_NS_W}}}w": str(total_w_twips), f"{{{_NS_W}}}type": "dxa"})
-    etree.SubElement(tblPr, f"{{{_NS_W}}}tblLayout", **{f"{{{_NS_W}}}type": "fixed"})
 
     tblBorders = etree.SubElement(tblPr, f"{{{_NS_W}}}tblBorders")
     for side, sz_val in (
@@ -798,38 +1051,45 @@ def _make_native_word_table_drawing(
         ("insideH", b_sz),
         ("insideV", b_sz),
     ):
-        etree.SubElement(
-            tblBorders,
-            f"{{{_NS_W}}}{side}",
-            **{
+        if b_hex:
+            b_attrs = {
                 f"{{{_NS_W}}}val": "single",
                 f"{{{_NS_W}}}sz": sz_val,
                 f"{{{_NS_W}}}space": "0",
                 f"{{{_NS_W}}}color": b_hex,
-            },
-        )
+            }
+        else:
+            b_attrs = {
+                f"{{{_NS_W}}}val": "none",
+                f"{{{_NS_W}}}sz": "0",
+                f"{{{_NS_W}}}space": "0",
+                f"{{{_NS_W}}}color": "auto",
+            }
+        etree.SubElement(tblBorders, f"{{{_NS_W}}}{side}", **b_attrs)
+
+    etree.SubElement(tblPr, f"{{{_NS_W}}}tblLayout", **{f"{{{_NS_W}}}type": "fixed"})
 
     tblCellMar = etree.SubElement(tblPr, f"{{{_NS_W}}}tblCellMar")
     for side, mar in (("top", "20"), ("bottom", "20"), ("left", "65"), ("right", "65")):
-        etree.SubElement(tblCellMar, f"{{{_NS_W}}}{side}", **{f"{{{_NS_W}}}w": mar, f"{{{_NS_W}}}type": "dxa"})
+        scaled_mar = str(max(8, int(round(int(mar) * page_scale))))
+        etree.SubElement(tblCellMar, f"{{{_NS_W}}}{side}", **{f"{{{_NS_W}}}w": scaled_mar, f"{{{_NS_W}}}type": "dxa"})
 
     tblGrid = etree.SubElement(tbl, f"{{{_NS_W}}}tblGrid")
     for wt in col_widths_twips:
         etree.SubElement(tblGrid, f"{{{_NS_W}}}gridCol", **{f"{{{_NS_W}}}w": str(wt)})
 
+    empty_half_pts = str(max(12, int(round(22 * page_scale))))
     for r_i in range(R):
-        row_h_pt = max(14.0, row_ys[r_i + 1] - row_ys[r_i])
+        row_h_pt = max(10.0, (row_ys[r_i + 1] - row_ys[r_i]) * page_scale)
         max_cell_lines = max(
             (len(cell_lines.get((r_i, ci), [])) for ci in range(C) if vmerge[r_i][ci] != "continue"),
             default=0,
         )
-        # Lock single-line/empty data rows to exact PDF height so tall 12-row forms NEVER overflow into page footers,
-        # while allowing multi-line content rows to expand naturally via 'atLeast'!
         if r_i > 0 and max_cell_lines <= 1 and not any(vmerge[r_i][ci] == "restart" for ci in range(C)):
-            row_h_twips = max(220, int(round((row_h_pt - 0.8) * TWIPS_PER_PT)))
+            row_h_twips = max(180, int(round((row_h_pt - 0.8 * page_scale) * TWIPS_PER_PT)))
             h_rule = "exact"
         else:
-            row_h_twips = max(240, int(round((row_h_pt - 1.5) * TWIPS_PER_PT)))
+            row_h_twips = max(200, int(round((row_h_pt - 1.5 * page_scale) * TWIPS_PER_PT)))
             h_rule = "atLeast"
 
         tr = etree.SubElement(tbl, f"{{{_NS_W}}}tr")
@@ -875,12 +1135,11 @@ def _make_native_word_table_drawing(
 
             etree.SubElement(tcPr, f"{{{_NS_W}}}vAlign", **{f"{{{_NS_W}}}val": "center"})
 
-            # Determine if this cell has a dark header background (e.g. burgundy) so text stays crisp white if needed
-            is_dark_bg = False
+            bg_lum: float | None = None
             if fill_hex and len(fill_hex) == 6:
                 try:
                     rr, gg, bb = int(fill_hex[0:2], 16), int(fill_hex[2:4], 16), int(fill_hex[4:6], 16)
-                    is_dark_bg = (0.299 * rr + 0.587 * gg + 0.114 * bb) < 120.0
+                    bg_lum = 0.299 * rr + 0.587 * gg + 0.114 * bb
                 except Exception:
                     pass
 
@@ -907,11 +1166,10 @@ def _make_native_word_table_drawing(
                         p,
                         ln,
                         c_jc,
-                        force_color_hex=("FFFFFF" if is_dark_bg else None),
-                        size_scale=0.95,
+                        size_scale=0.95 * page_scale,
+                        bg_lum=bg_lum,
                     )
             else:
-                # Ready-to-type RTL Arabic or LTR English paragraph in every empty cell!
                 p = etree.SubElement(tc, f"{{{_NS_W}}}p")
                 pPr = etree.SubElement(p, f"{{{_NS_W}}}pPr")
                 if table_is_rtl:
@@ -924,18 +1182,17 @@ def _make_native_word_table_drawing(
                     f"{{{_NS_W}}}rFonts",
                     **{f"{{{_NS_W}}}ascii": empty_font, f"{{{_NS_W}}}hAnsi": empty_font, f"{{{_NS_W}}}cs": empty_font},
                 )
-                etree.SubElement(rPr, f"{{{_NS_W}}}sz", **{f"{{{_NS_W}}}val": "22"})
-                etree.SubElement(rPr, f"{{{_NS_W}}}szCs", **{f"{{{_NS_W}}}val": "22"})
+                etree.SubElement(rPr, f"{{{_NS_W}}}sz", **{f"{{{_NS_W}}}val": empty_half_pts})
+                etree.SubElement(rPr, f"{{{_NS_W}}}szCs", **{f"{{{_NS_W}}}val": empty_half_pts})
                 if table_is_rtl:
                     etree.SubElement(rPr, f"{{{_NS_W}}}rtl")
                 else:
                     etree.SubElement(rPr, f"{{{_NS_W}}}lang", **{f"{{{_NS_W}}}val": "en-US"})
 
-    # Anchor table inside a borderless transparent <wps:wsp><wps:txbx> at exact page (x, y)
-    x_emu = max(0, int(round((float(tb.x0) - float(page_rect.x0)) * EMU_PER_PT)))
-    y_emu = max(0, int(round((float(tb.y0) - float(page_rect.y0)) * EMU_PER_PT)))
-    w_emu = max(127000, int(round((float(tb.width) + 2.0) * EMU_PER_PT)))
-    h_emu = max(127000, int(round((float(tb.height) + 12.0) * EMU_PER_PT)))
+    x_emu = max(0, int(round((float(tb.x0) - float(page_rect.x0)) * page_scale * EMU_PER_PT)))
+    y_emu = max(0, int(round((float(tb.y0) - float(page_rect.y0)) * page_scale * EMU_PER_PT)))
+    w_emu = max(127000, int(round((float(tb.width) + 2.0) * page_scale * EMU_PER_PT)))
+    h_emu = max(127000, int(round((float(tb.height) + 12.0) * page_scale * EMU_PER_PT)))
 
     shell_xml = f"""
     <w:drawing xmlns:w="{_NS_W}" xmlns:wp="{_NS_WP}" xmlns:a="{_NS_A}" xmlns:wps="{_NS_WPS}">
@@ -977,7 +1234,6 @@ def _make_native_word_table_drawing(
     if txbx is not None:
         txbx_content = etree.SubElement(txbx, f"{{{_NS_W}}}txbxContent")
         txbx_content.append(tbl)
-        # Word OOXML schema requires <w:txbxContent> to end with a trailing <w:p> after a <w:tbl>!
         trail_p = etree.SubElement(txbx_content, f"{{{_NS_W}}}p")
         trail_pPr = etree.SubElement(trail_p, f"{{{_NS_W}}}pPr")
         etree.SubElement(
@@ -996,13 +1252,15 @@ def _make_empty_cell_textbox_drawing(
     page_rect: pymupdf.Rect,
     docpr_id: int,
     z_height: int,
+    page_scale: float = 1.0,
 ) -> etree._Element:
     """Create an editable transparent RTL Word TextBox inside an empty cell of a complex screenshot-fallback table."""
     pad = 2.0
-    x_emu = max(0, int(round((cx0 + pad - float(page_rect.x0)) * EMU_PER_PT)))
-    y_emu = max(0, int(round((cy0 + pad - float(page_rect.y0)) * EMU_PER_PT)))
-    w_emu = max(127000, int(round(max(12.0, (cx1 - cx0) - pad * 2) * EMU_PER_PT)))
-    h_emu = max(127000, int(round(max(12.0, (cy1 - cy0) - pad * 2) * EMU_PER_PT)))
+    x_emu = max(0, int(round((cx0 + pad - float(page_rect.x0)) * page_scale * EMU_PER_PT)))
+    y_emu = max(0, int(round((cy0 + pad - float(page_rect.y0)) * page_scale * EMU_PER_PT)))
+    w_emu = max(127000, int(round(max(12.0, (cx1 - cx0) - pad * 2) * page_scale * EMU_PER_PT)))
+    h_emu = max(127000, int(round(max(12.0, (cy1 - cy0) - pad * 2) * page_scale * EMU_PER_PT)))
+    empty_sz = str(max(12, int(round(22 * page_scale))))
 
     shell_xml = f"""
     <w:drawing xmlns:w="{_NS_W}" xmlns:wp="{_NS_WP}" xmlns:a="{_NS_A}" xmlns:wps="{_NS_WPS}">
@@ -1035,7 +1293,7 @@ def _make_empty_cell_textbox_drawing(
                       <w:jc w:val="start"/>
                       <w:rPr>
                         <w:rFonts w:ascii="Segoe UI" w:hAnsi="Segoe UI" w:cs="Segoe UI"/>
-                        <w:sz w:val="22"/><w:szCs w:val="22"/><w:rtl/>
+                        <w:sz w:val="{empty_sz}"/><w:szCs w:val="{empty_sz}"/><w:rtl/>
                       </w:rPr>
                     </w:pPr>
                   </w:p>
@@ -1058,6 +1316,7 @@ def _make_editable_word_textbox_drawing(
     page_rect: pymupdf.Rect,
     docpr_id: int,
     z_height: int,
+    page_scale: float = 1.0,
 ) -> etree._Element | None:
     """Build a 100% native editable Microsoft Word DrawingML TextBox (<wps:wsp>) anchored to exact page coordinates!"""
     if not group_lines:
@@ -1073,9 +1332,6 @@ def _make_editable_word_textbox_drawing(
     all_text = " ".join("".join(s["text"] for s in ln["spans"]) for ln in group_lines)
     is_rtl_block = has_arabic(all_text)
 
-    # Exact geometric alignment:
-    # - Centered circles / TOC cards / centered titles have center_spread strictly smaller than right/left spread!
-    # - Wide Arabic body paragraphs (like المقدمة / هدف الملف) have tight flush right margin (body_right_spread <= 14pt)!
     if len(group_lines) >= 2:
         rights = [ln["bbox"][2] for ln in group_lines]
         lefts = [ln["bbox"][0] for ln in group_lines]
@@ -1105,7 +1361,7 @@ def _make_editable_word_textbox_drawing(
     else:
         page_cx = (float(page_rect.x0) + float(page_rect.x1)) * 0.5
         blk_cx = (bx0 + bx1) * 0.5
-        if abs(blk_cx - page_cx) < (page_rect.width * 0.06) or raw_w < 115.0:
+        if abs(blk_cx - page_cx) < (page_rect.width * 0.06) or len(all_text.strip()) <= 4:
             jc_val = "center"
         else:
             jc_val = "right" if is_rtl_block else "left"
@@ -1114,33 +1370,55 @@ def _make_editable_word_textbox_drawing(
     max_sz = max(float(ln.get("size") or 12.0) for ln in group_lines)
     is_single_line = len(group_lines) == 1
 
-    pad_w = min(30.0, raw_w * 0.16 + 10.0)
-    if jc_val == "center":
-        bx0 = max(float(page_rect.x0), bx0 - pad_w * 0.5)
-    elif jc_val == "right":
-        bx0 = max(float(page_rect.x0), bx0 - pad_w)
-    bw = min(float(page_rect.x1) - bx0, raw_w + pad_w)
-    bw = max(22.0, bw)
+    # Detect rotated / vertical text direction from line "dir": (dx, dy)
+    rot_deg = 0.0
+    dir_vec = group_lines[0].get("dir")
+    if isinstance(dir_vec, (tuple, list)) and len(dir_vec) >= 2:
+        dx_d, dy_d = float(dir_vec[0]), float(dir_vec[1])
+        if abs(dx_d) > 1e-4 or abs(dy_d) > 1e-4:
+            ang = math.degrees(math.atan2(dy_d, dx_d))
+            if abs(ang) > 5.0:
+                rot_deg = ang
 
-    if is_single_line:
-        # Center single-line badges, banners & square numbers (02..16) DEAD-CENTER on the exact glyph vertical midpoint!
-        # Must use <a:noAutofit/> so Word honors anchor="ctr" instead of collapsing the box upward!
-        cy_mid = (by0 + by1) * 0.5
-        bh = max(raw_h * 1.40, first_sz * 1.55, 16.0)
-        adj_by0 = max(float(page_rect.y0), cy_mid - bh * 0.5)
+    rot_ooxml = int(round(rot_deg * 60000.0)) if abs(rot_deg) > 5.0 else 0
+    if abs(rot_deg) > 5.0:
+        cx_box = (bx0 + bx1) * 0.5
+        cy_box = (by0 + by1) * 0.5
+        rad = math.radians(rot_deg)
+        est_len = max(22.0, abs(raw_w * math.cos(rad)) + abs(raw_h * math.sin(rad)))
+        pad_w = min(24.0, est_len * 0.14 + 8.0)
+        bw = est_len + pad_w
+        bh = max(first_sz * 1.55, 16.0)
+        bx0 = cx_box - bw * 0.5
+        adj_by0 = cy_box - bh * 0.5
         v_anchor = "ctr"
         autofit_xml = "<a:noAutofit/>"
     else:
-        top_lead = min(5.5, max(1.0, first_sz * 0.14))
-        adj_by0 = max(float(page_rect.y0), by0 - top_lead)
-        bh = max(18.0, raw_h * 1.14 + top_lead + 5.0)
-        v_anchor = "t"
-        autofit_xml = "<a:spAutoFit/>"
+        pad_w = min(30.0, raw_w * 0.16 + 10.0)
+        if jc_val == "center":
+            bx0 = max(float(page_rect.x0), bx0 - pad_w * 0.5)
+        elif jc_val == "right":
+            bx0 = max(float(page_rect.x0), bx0 - pad_w)
+        bw = min(float(page_rect.x1) - bx0, raw_w + pad_w)
+        bw = max(22.0, bw)
 
-    x_emu = max(0, int(round((bx0 - float(page_rect.x0)) * EMU_PER_PT)))
-    y_emu = max(0, int(round((adj_by0 - float(page_rect.y0)) * EMU_PER_PT)))
-    w_emu = max(127000, int(round(bw * EMU_PER_PT)))
-    h_emu = max(127000, int(round(bh * EMU_PER_PT)))
+        if is_single_line:
+            cy_mid = (by0 + by1) * 0.5
+            bh = max(raw_h * 1.40, first_sz * 1.55, 16.0)
+            adj_by0 = max(float(page_rect.y0), cy_mid - bh * 0.5)
+            v_anchor = "ctr"
+            autofit_xml = "<a:noAutofit/>"
+        else:
+            top_lead = min(5.5, max(1.0, first_sz * 0.14))
+            adj_by0 = max(float(page_rect.y0), by0 - top_lead)
+            bh = max(18.0, raw_h * 1.14 + top_lead + 5.0)
+            v_anchor = "t"
+            autofit_xml = "<a:spAutoFit/>"
+
+    x_emu = max(0, int(round((bx0 - float(page_rect.x0)) * page_scale * EMU_PER_PT)))
+    y_emu = max(0, int(round((adj_by0 - float(page_rect.y0)) * page_scale * EMU_PER_PT)))
+    w_emu = max(127000, int(round(bw * page_scale * EMU_PER_PT)))
+    h_emu = max(127000, int(round(bh * page_scale * EMU_PER_PT)))
 
     line_twips: int | None = None
     line_rule = "atLeast"
@@ -1152,18 +1430,24 @@ def _make_editable_word_textbox_drawing(
         ]
         if steps:
             avg_pt = sum(steps) / len(steps)
-            # Lock exact PDF vertical cadence so long Arabic paragraphs NEVER stretch over frames/curves/badges!
-            # (With tight-metric Alexandria/Almarai at ~0.90x scale, natural height is ~1.12x max_sz -> zero clipping!)
             min_safe_pt = max(8.0, max_sz * 1.14)
             target_pt = max(avg_pt * 0.98, min_safe_pt)
-            line_twips = max(140, int(round(target_pt * 20.0)))
-            line_rule = "exact" if avg_pt >= max_sz * 1.12 else "atLeast"
+            line_twips = max(100, int(round(target_pt * page_scale * 20.0)))
+            line_rule = "atLeast"
 
     txbx_content = etree.Element(f"{{{_NS_W}}}txbxContent")
     for ln in group_lines:
         p = etree.SubElement(txbx_content, f"{{{_NS_W}}}p")
-        _append_runs_to_word_p(p, ln, jc_val, line_twips=line_twips, line_rule=line_rule)
+        _append_runs_to_word_p(
+            p,
+            ln,
+            jc_val,
+            line_twips=line_twips,
+            line_rule=line_rule,
+            size_scale=page_scale,
+        )
 
+    rot_attr = f' rot="{rot_ooxml}"' if rot_ooxml != 0 else ""
     shell_xml = f"""
     <w:drawing xmlns:w="{_NS_W}" xmlns:wp="{_NS_WP}" xmlns:a="{_NS_A}" xmlns:wps="{_NS_WPS}">
       <wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{z_height}"
@@ -1181,7 +1465,7 @@ def _make_editable_word_textbox_drawing(
             <wps:wsp>
               <wps:cNvSpPr txBox="1"/>
               <wps:spPr>
-                <a:xfrm>
+                <a:xfrm{rot_attr}>
                   <a:off x="0" y="0"/>
                   <a:ext cx="{w_emu}" cy="{h_emu}"/>
                 </a:xfrm>
@@ -1206,16 +1490,245 @@ def _make_editable_word_textbox_drawing(
     return drawing
 
 
+def _annotate_drawings_with_clip_stack(
+    drawings: list[dict[str, Any]],
+    page_rect: pymupdf.Rect,
+) -> list[dict[str, Any]]:
+    """Track PyMuPDF extended clip stack by `level` and attach `_active_clip` to each drawing."""
+    clip_stack: dict[int, pymupdf.Rect] = {}
+    out: list[dict[str, Any]] = []
+    for d in drawings:
+        lvl = int(d.get("level") or 0)
+        for k in [k for k in clip_stack if k >= lvl]:
+            del clip_stack[k]
+        if d.get("type") == "clip":
+            cr = d.get("scissor") or d.get("rect")
+            if cr is not None:
+                clip_stack[lvl] = pymupdf.Rect(cr)
+            out.append(d)
+            continue
+        eff_clip = pymupdf.Rect(page_rect)
+        for ck in sorted(clip_stack):
+            eff_clip = eff_clip & clip_stack[ck]
+        if d.get("scissor") is not None:
+            eff_clip = eff_clip & pymupdf.Rect(d["scissor"])
+        d_copy = dict(d)
+        d_copy["_active_clip"] = eff_clip
+        out.append(d_copy)
+    return out
+
+
+def _drawing_style_key(d: dict[str, Any]) -> tuple[Any, ...]:
+    dtype = str(d.get("type") or "")
+    has_fill = ("f" in dtype) if dtype else (d.get("fill") is not None)
+    has_stroke = ("s" in dtype) if dtype else (d.get("color") is not None)
+    fhex = _rgb_tuple_to_hex(d.get("fill")) if has_fill else None
+    shex = _rgb_tuple_to_hex(d.get("color")) if has_stroke else None
+    sw = round(float(d.get("width") or 0.0), 2)
+    fop = round(float(d.get("fill_opacity") if d.get("fill_opacity") is not None else 1.0), 2)
+    sop = round(float(d.get("stroke_opacity") if d.get("stroke_opacity") is not None else 1.0), 2)
+    clip = d.get("_active_clip")
+    clip_k = (round(clip.x0, 1), round(clip.y0, 1), round(clip.x1, 1), round(clip.y1, 1)) if clip else None
+    return (dtype, fhex, shex, sw, fop, sop, str(d.get("dashes") or ""), bool(d.get("closePath")), clip_k)
+
+
+def _compact_drawings_if_needed(
+    drawings: list[dict[str, Any]],
+    page_rect: pymupdf.Rect,
+    max_count: int = 4000,
+) -> list[dict[str, Any]]:
+    """Filter clipped-out drawings and merge consecutive small identically-styled shapes if > max_count."""
+    visible: list[dict[str, Any]] = []
+    for d in drawings:
+        if d.get("type") == "clip":
+            continue
+        r = d.get("rect")
+        clip = d.get("_active_clip") or page_rect
+        if not r or clip.is_empty or not pymupdf.Rect(r).intersects(clip):
+            continue
+        visible.append(d)
+
+    if len(visible) <= max_count:
+        return visible
+
+    merged: list[dict[str, Any]] = []
+    for d in visible:
+        r = pymupdf.Rect(d["rect"])
+        items = list(d.get("items") or [])
+        is_small = (r.width * r.height <= 625.0) or (len(items) <= 6)
+        if merged and is_small:
+            prev = merged[-1]
+            pr_prev = pymupdf.Rect(prev["rect"])
+            prev_items = prev.get("items") or []
+            prev_small = (pr_prev.width * pr_prev.height <= 625.0) or (len(prev_items) <= 6)
+            if prev_small and len(prev_items) + len(items) <= 200 and _drawing_style_key(prev) == _drawing_style_key(d):
+                comb = pr_prev | r
+                if comb.width <= page_rect.width * 0.65 and comb.height <= page_rect.height * 0.65:
+                    can_concat = all(it[0] in ("re", "qu") for it in prev_items) and all(it[0] in ("re", "qu") for it in items)
+                    if not can_concat and prev_items and items:
+                        last_it, first_it = prev_items[-1], items[0]
+                        if last_it[0] in ("l", "c") and first_it[0] in ("l", "c"):
+                            p_end = last_it[-1]
+                            p_start = first_it[1]
+                            if abs(p_end.x - p_start.x) > 0.35 or abs(p_end.y - p_start.y) > 0.35:
+                                can_concat = True
+                    if can_concat:
+                        prev["items"] = prev_items + items
+                        prev["rect"] = comb
+                        continue
+        merged.append(dict(d))
+
+    if len(merged) <= max_count:
+        return merged
+
+    indexed = list(enumerate(merged))
+    indexed.sort(
+        key=lambda kv: (kv[1]["rect"].width * kv[1]["rect"].height) if kv[1].get("rect") else 0.0,
+        reverse=True,
+    )
+    keep = {kv[0] for kv in indexed[:max_count]}
+    return [d for i, d in enumerate(merged) if i in keep]
+
+
+def _attach_line_directions(visual_lines: list[dict[str, Any]], blocks: list[dict[str, Any]]) -> None:
+    """Attach non-horizontal PyMuPDF `dir` vectors from raw text blocks onto visual_lines."""
+    rot_entries: list[tuple[pymupdf.Rect, tuple[float, float]]] = []
+    for blk in blocks:
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines") or []:
+            dv = ln.get("dir")
+            bb = ln.get("bbox")
+            if not dv or not bb or len(dv) < 2:
+                continue
+            ang = math.degrees(math.atan2(float(dv[1]), float(dv[0])))
+            if abs(ang) > 5.0:
+                rot_entries.append((pymupdf.Rect(bb), (float(dv[0]), float(dv[1]))))
+    if not rot_entries:
+        return
+    for vln in visual_lines:
+        vb = pymupdf.Rect(vln["bbox"])
+        v_area = max(1.0, vb.get_area())
+        best_dir = None
+        best_ov = 0.0
+        for rb, dv in rot_entries:
+            inter = vb & rb
+            if not inter.is_empty:
+                ov = inter.get_area() / min(v_area, max(1.0, rb.get_area()))
+                if ov > best_ov and ov >= 0.40:
+                    best_ov = ov
+                    best_dir = dv
+        if best_dir is not None:
+            vln["dir"] = best_dir
+
+
+def _load_xref_pil_image(doc_pdf: pymupdf.Document, xref: int) -> Image.Image | None:
+    try:
+        pix = pymupdf.Pixmap(doc_pdf, xref)
+        if pix.n - pix.alpha > 3:
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+        img_dict = doc_pdf.extract_image(xref)
+        smask = img_dict.get("smask", 0) if isinstance(img_dict, dict) else 0
+        if smask and smask > 0:
+            try:
+                mask_pix = pymupdf.Pixmap(doc_pdf, smask)
+                if mask_pix.width == pix.width and mask_pix.height == pix.height:
+                    pix = pymupdf.Pixmap(pix, mask_pix)
+            except Exception:
+                pass
+        mode = "RGBA" if pix.alpha else "RGB"
+        return Image.frombytes(mode, [pix.width, pix.height], pix.samples)
+    except Exception:
+        return None
+
+
+def _has_non_trivial_img_transform(info: dict[str, Any]) -> bool:
+    tr = info.get("transform")
+    if not tr or len(tr) < 4:
+        return False
+    a, b, c, d = float(tr[0]), float(tr[1]), float(tr[2]), float(tr[3])
+    return abs(b) > 1e-3 or abs(c) > 1e-3 or a < 0 or d < 0
+
+
+def _apply_img_transform_pil(im: Image.Image, tr: tuple[float, ...], raw_bbox: pymupdf.Rect) -> Image.Image:
+    a, b, c, d, e, f = (float(tr[i]) for i in range(6))
+    if abs(b) <= 1e-3 and abs(c) <= 1e-3:
+        if a < 0:
+            im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        if d < 0:
+            im = im.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        return im
+    if abs(a) <= 1e-3 and abs(d) <= 1e-3:
+        if b < 0 and c > 0:
+            return im.transpose(Image.Transpose.ROTATE_90)
+        if b > 0 and c < 0:
+            return im.transpose(Image.Transpose.ROTATE_270)
+        if b < 0 and c < 0:
+            return im.transpose(Image.Transpose.TRANSVERSE)
+        return im.transpose(Image.Transpose.TRANSPOSE)
+
+    # General non-orthogonal rotation/skew mapped onto RGBA canvas matching raw_bbox
+    W, H = im.size
+    rw = max(1.0, float(raw_bbox.width))
+    rh = max(1.0, float(raw_bbox.height))
+    scale_px = min(2.0, max(1.0, max(W, H) / max(rw, rh)))
+    out_w = max(8, min(2800, int(round(rw * scale_px))))
+    out_h = max(8, min(2800, int(round(rh * scale_px))))
+
+    m00, m01 = a / max(1, W), c / max(1, H)
+    m10, m11 = b / max(1, W), d / max(1, H)
+    det = m00 * m11 - m01 * m10
+    if abs(det) < 1e-9:
+        return im
+    sx = rw / float(out_w)
+    sy = rh / float(out_h)
+    dx0 = float(raw_bbox.x0) - e
+    dy0 = float(raw_bbox.y0) - f
+    coeffs = (
+        (m11 * sx) / det,
+        (-m01 * sy) / det,
+        (m11 * dx0 - m01 * dy0) / det,
+        (-m10 * sx) / det,
+        (m00 * sy) / det,
+        (-m10 * dx0 + m00 * dy0) / det,
+    )
+    return im.convert("RGBA").transform((out_w, out_h), Image.Transform.AFFINE, coeffs, resample=Image.Resampling.BICUBIC)
+
+
+def _match_bboxlog_seqno(
+    rect: pymupdf.Rect,
+    bboxlog_imgs: list[tuple[int, pymupdf.Rect]],
+    used_indices: set[int],
+    fallback: int,
+) -> int:
+    best_seq = -1
+    best_score = 0.0
+    r_area = max(1.0, rect.get_area())
+    for seq_idx, bb in bboxlog_imgs:
+        if seq_idx in used_indices:
+            continue
+        inter = rect & bb
+        if inter.is_empty:
+            continue
+        ov = inter.get_area() / max(1.0, min(r_area, max(1.0, bb.get_area())))
+        if ov > best_score:
+            best_score = ov
+            best_seq = seq_idx
+    if best_seq >= 0 and best_score >= 0.35:
+        used_indices.add(best_seq)
+        return best_seq
+    return fallback
+
+
 def _build_native_editable_docx(pdf_path: str, out_docx: str, tmp_dir: str) -> bool:
     """Build a 100% NATIVE EDITABLE Microsoft Word (.docx):
     - Native editable Vector Shapes (<wps:wsp><a:custGeom>) — ZERO full-page background screenshots!
-    - Independent movable Raster Images (<pic:pic>) with alpha transparency
-    - Native editable RTL Word Tables (<w:tbl>) with exact column widths, merges, header fills & typable cells
-      (and crisp table crop + editable TextBox in every cell for non-grid complex tables!)
-    - Native editable Arabic RTL TextBoxes (<wps:wsp txBox="1">) with accurate right-alignment & zero clipping!
+    - Independent movable Raster Images (<pic:pic>) with alpha transparency & exact transforms/crops
+    - Native editable RTL/LTR Word Tables (<w:tbl>) with exact column widths, hmerge + vmerge, fills & typable cells
+    - Native editable Arabic RTL / English LTR TextBoxes (<wps:wsp txBox="1">) with accurate alignment & rotation!
     """
     from docx import Document as DocxDocument
-    from docx.enum.section import WD_SECTION
+    from docx.enum.section import WD_ORIENT, WD_SECTION
     from docx.shared import Emu, Pt
 
     doc_pdf = pymupdf.open(pdf_path)
@@ -1226,26 +1739,32 @@ def _build_native_editable_docx(pdf_path: str, out_docx: str, tmp_dir: str) -> b
         word_doc = DocxDocument()
         docpr_id = 100
         img_cache: dict[tuple[int, int, int], bytes] = {}
+        max_dim_pt = 21.8 * 72.0  # Strict Word 22-inch OOXML page limit safety margin (1569.6 pt)
 
+        prev_w_emu = -1
+        prev_h_emu = -1
         for pi in range(doc_pdf.page_count):
             page = doc_pdf[pi]
             pr = page.rect
-            w_emu = int(round(pr.width * EMU_PER_PT))
-            h_emu = int(round(pr.height * EMU_PER_PT))
+            page_scale = min(1.0, max_dim_pt / max(pr.width, pr.height, 1.0))
+            w_emu = int(round(pr.width * page_scale * EMU_PER_PT))
+            h_emu = int(round(pr.height * page_scale * EMU_PER_PT))
 
             if pi == 0:
                 sec = word_doc.sections[0]
                 anchor_p = word_doc.paragraphs[0] if word_doc.paragraphs else word_doc.add_paragraph()
             else:
-                prev_r = doc_pdf[pi - 1].rect
-                if abs(prev_r.width - pr.width) < 2.0 and abs(prev_r.height - pr.height) < 2.0:
+                if abs(prev_w_emu - w_emu) < 25400 and abs(prev_h_emu - h_emu) < 25400:
                     anchor_p = word_doc.add_paragraph()
                     anchor_p.paragraph_format.page_break_before = True
                     sec = word_doc.sections[-1]
                 else:
                     sec = word_doc.add_section(WD_SECTION.NEW_PAGE)
                     anchor_p = word_doc.add_paragraph()
+            prev_w_emu = w_emu
+            prev_h_emu = h_emu
 
+            sec.orientation = WD_ORIENT.LANDSCAPE if pr.width > pr.height else WD_ORIENT.PORTRAIT
             sec.page_width = Emu(w_emu)
             sec.page_height = Emu(h_emu)
             sec.top_margin = Emu(0)
@@ -1258,17 +1777,21 @@ def _build_native_editable_docx(pdf_path: str, out_docx: str, tmp_dir: str) -> b
             anchor_p.paragraph_format.space_before = Pt(0)
             anchor_p.paragraph_format.space_after = Pt(0)
 
-            # 0. Extract & rescue all text lines on the page FIRST so tables & textboxes share exact rescued text
+            # 0. Extract & rescue all text lines on the page FIRST so tables, inpainting & textboxes share exact text
             tdict = page.get_text("dict") or {}
             blocks = tdict.get("blocks") or []
             raw_visual_lines = _flatten_and_merge_row_lines(blocks)
+            _attach_line_directions(raw_visual_lines, blocks)
             is_scanned_page = (len(raw_visual_lines) == 0) and bool(page.get_image_info(xrefs=False))
             visual_lines = _rescue_garbled_lines_on_page(page, raw_visual_lines, tmp_dir, doc=doc_pdf)
+            if not is_scanned_page:
+                _attach_line_directions(visual_lines, blocks)
 
-            # 1. Detect real vector tables AND OpenCV raster table images (reconstructed into true native editable Word tables!)
+            # 1. Detect real vector tables AND raster table images
             from .raster_table import detect_raster_tables_on_page
 
-            drawings = page.get_drawings() or []
+            raw_drawings = page.get_drawings(extended=True) or []
+            drawings = _annotate_drawings_with_clip_stack(raw_drawings, pr)
             tables = _detect_real_tables(page, drawings)
             raster_tables, suppressed_img_rects = detect_raster_tables_on_page(
                 page, doc_pdf, tmp_dir, existing_tables=tables
@@ -1278,41 +1801,38 @@ def _build_native_editable_docx(pdf_path: str, out_docx: str, tmp_dir: str) -> b
                 suppressed_draw_indices.update(tinfo["drawing_indices"])
             tables.extend(raster_tables)
 
-            # Cap extreme decorative path counts while preserving largest/important shapes & Z-order
-            filtered_drawings = [d for i, d in enumerate(drawings) if i not in suppressed_draw_indices]
-            if len(filtered_drawings) > 1000:
-                indexed = list(enumerate(filtered_drawings))
-                indexed.sort(
-                    key=lambda kv: (kv[1]["rect"].width * kv[1]["rect"].height) if kv[1].get("rect") else 0.0,
-                    reverse=True,
-                )
-                keep = {kv[0] for kv in indexed[:1000]}
-                filtered_drawings = [d for i, d in enumerate(filtered_drawings) if i in keep]
+            kept_drawings = [d for i, d in enumerate(drawings) if i not in suppressed_draw_indices]
+            filtered_drawings = _compact_drawings_if_needed(kept_drawings, pr, max_count=4000)
 
-            # 2. Emit 100% NATIVE EDITABLE Vector Shapes (<wps:wsp><a:custGeom>) in exact painter's Z-order!
-            z_cursor = 10000
-            for drw in filtered_drawings:
-                shp_el = _make_native_vector_shape_drawing(drw, pr, docpr_id, z_cursor)
-                if shp_el is not None:
-                    r_shp = anchor_p.add_run()
-                    r_shp._r.append(shp_el)
-                    docpr_id += 1
-                    z_cursor += 16
+            # 2 & 3. Emit Vector Shapes + Raster Images in TRUE Painter's Z-order via seqno + page.get_bboxlog()
+            bboxlog_imgs: list[tuple[int, pymupdf.Rect]] = []
+            try:
+                for b_idx, b_item in enumerate(page.get_bboxlog() or []):
+                    if b_item and b_item[0] == "fill-image":
+                        bboxlog_imgs.append((b_idx, pymupdf.Rect(b_item[1])))
+            except Exception:
+                bboxlog_imgs = []
 
-            # 3. Emit 100% INDEPENDENT MOVABLE Raster Images (<pic:pic>) — including inline PDF images (xref == 0)!
+            used_img_seqnos: set[int] = set()
+            paint_ops: list[tuple[int, int, str, Any]] = []
+            fallback_seq = len(bboxlog_imgs) + len(filtered_drawings) + 10
+
+            for idx_d, drw in enumerate(filtered_drawings):
+                seq = int(drw["seqno"]) if drw.get("seqno") is not None else idx_d
+                paint_ops.append((seq, idx_d, "shape", drw))
+
             img_infos = page.get_image_info(xrefs=True) or []
             seen_img_boxes: set[tuple[int, int, int, int, int]] = set()
             inline_rects: list[pymupdf.Rect] = []
-            z_cursor = max(z_cursor + 1000, 120000000)
-            for info in img_infos:
+            for idx_i, info in enumerate(img_infos):
                 xref = int(info.get("xref") or 0)
                 bbox = info.get("bbox")
                 if not bbox:
                     continue
-                ir = pymupdf.Rect(bbox) & pr
+                raw_ir = pymupdf.Rect(bbox)
+                ir = raw_ir & pr
                 if ir.is_empty or ir.width < 2.0 or ir.height < 2.0:
                     continue
-                # Skip images inside complex screenshot-fallback tables OR raster table images reconstructed into native <w:tbl>!
                 if any((not t["buildable"]) and t["bbox"].intersects(ir) for t in tables):
                     continue
                 if any((sr & ir).get_area() >= 0.45 * min(ir.get_area(), sr.get_area()) for sr in suppressed_img_rects):
@@ -1324,38 +1844,9 @@ def _build_native_editable_docx(pdf_path: str, out_docx: str, tmp_dir: str) -> b
                 if key in seen_img_boxes:
                     continue
                 seen_img_boxes.add(key)
-                stream = _extract_image_stream(
-                    doc_pdf,
-                    xref,
-                    display_w_pt=float(ir.width),
-                    display_h_pt=float(ir.height),
-                    cache=img_cache,
-                )
-                if stream is None:
-                    continue
-                r_id, _img = word_doc.part.get_or_add_image(stream)
-                ix_emu = max(0, int(round((float(ir.x0) - float(pr.x0)) * EMU_PER_PT)))
-                iy_emu = max(0, int(round((float(ir.y0) - float(pr.y0)) * EMU_PER_PT)))
-                iw_emu = max(12700, int(round(float(ir.width) * EMU_PER_PT)))
-                ih_emu = max(12700, int(round(float(ir.height) * EMU_PER_PT)))
-                is_bg_scan = is_scanned_page and ir.width >= pr.width * 0.70 and ir.height >= pr.height * 0.70
-                pic_el = _make_anchored_picture_drawing(
-                    r_id,
-                    ix_emu,
-                    iy_emu,
-                    iw_emu,
-                    ih_emu,
-                    docpr_id,
-                    15 if is_bg_scan else z_cursor,
-                    behind=is_bg_scan,
-                    name_prefix="Image",
-                )
-                r_pic = anchor_p.add_run()
-                r_pic._r.append(pic_el)
-                docpr_id += 1
-                z_cursor += 64
+                seq = _match_bboxlog_seqno(raw_ir, bboxlog_imgs, used_img_seqnos, fallback_seq + idx_i)
+                paint_ops.append((seq, len(filtered_drawings) + idx_i, "image", (info, raw_ir, ir)))
 
-            # Merge touching inline-image tiles (e.g. split logo/shield) and emit each as an independent crisp optimized graphic!
             if inline_rects:
                 merged_inline: list[pymupdf.Rect] = []
                 for ir in sorted(inline_rects, key=lambda r: (r.y0, r.x0)):
@@ -1368,24 +1859,147 @@ def _build_native_editable_docx(pdf_path: str, out_docx: str, tmp_dir: str) -> b
                             break
                     if not placed:
                         merged_inline.append(ir)
-                for mr in merged_inline:
+                for idx_m, mr in enumerate(merged_inline):
+                    seq = _match_bboxlog_seqno(mr, bboxlog_imgs, used_img_seqnos, fallback_seq + 500 + idx_m)
+                    paint_ops.append((seq, len(filtered_drawings) + len(img_infos) + idx_m, "inline", mr))
+
+            paint_ops.sort(key=lambda item: (item[0], item[1]))
+            z_cursor = 10000
+            for _seq, _tie, kind, payload in paint_ops:
+                if kind == "shape":
+                    shp_el = _make_native_vector_shape_drawing(payload, pr, docpr_id, z_cursor, page_scale=page_scale)
+                    if shp_el is not None:
+                        r_shp = anchor_p.add_run()
+                        r_shp._r.append(shp_el)
+                        docpr_id += 1
+                        z_cursor += 32
+                elif kind == "image":
+                    info, raw_ir, ir = payload
+                    xref = int(info.get("xref") or 0)
+                    is_bg_scan = is_scanned_page and ir.width >= pr.width * 0.70 and ir.height >= pr.height * 0.70
+                    has_scan_content = is_scanned_page and bool(visual_lines or tables)
+                    has_tr = _has_non_trivial_img_transform(info)
+                    has_bleed = (
+                        abs(ir.x0 - raw_ir.x0) > 0.5
+                        or abs(ir.y0 - raw_ir.y0) > 0.5
+                        or abs(raw_ir.x1 - ir.x1) > 0.5
+                        or abs(raw_ir.y1 - ir.y1) > 0.5
+                    )
+
+                    src_rect: tuple[int, int, int, int] | None = None
+                    stream: io.BytesIO | None = None
+
+                    if has_tr or (has_scan_content and ir.width >= pr.width * 0.40 and ir.height >= pr.height * 0.40):
+                        pil_im = _load_xref_pil_image(doc_pdf, xref)
+                        if pil_im is not None:
+                            if has_tr:
+                                pil_im = _apply_img_transform_pil(pil_im, info["transform"], raw_ir)
+                            # On scanned pages with extracted OCR text/tables, erase ink pixels so NO double ghost text remains
+                            if has_scan_content:
+                                if has_bleed and raw_ir.width > 0 and raw_ir.height > 0:
+                                    pw, ph = pil_im.size
+                                    cx0 = max(0, int(round((ir.x0 - raw_ir.x0) / raw_ir.width * pw)))
+                                    cy0 = max(0, int(round((ir.y0 - raw_ir.y0) / raw_ir.height * ph)))
+                                    cx1 = min(pw, int(round((ir.x1 - raw_ir.x0) / raw_ir.width * pw)))
+                                    cy1 = min(ph, int(round((ir.y1 - raw_ir.y0) / raw_ir.height * ph)))
+                                    if cx1 > cx0 + 4 and cy1 > cy0 + 4:
+                                        pil_im = pil_im.crop((cx0, cy0, cx1, cy1))
+                                        has_bleed = False
+                                pil_rgb = pil_im.convert("RGB")
+                                pw, ph = pil_rgb.size
+                                sx_p = pw / max(1e-6, float(ir.width))
+                                sy_p = ph / max(1e-6, float(ir.height))
+                                ocr_px = [
+                                    {
+                                        "bbox_px": (
+                                            int(round((ln["bbox"][0] - ir.x0) * sx_p)),
+                                            int(round((ln["bbox"][1] - ir.y0) * sy_p)),
+                                            int(round((ln["bbox"][2] - ir.x0) * sx_p)),
+                                            int(round((ln["bbox"][3] - ir.y0) * sy_p)),
+                                        )
+                                    }
+                                    for ln in visual_lines
+                                    if pymupdf.Rect(ln["bbox"]).intersects(ir)
+                                ]
+                                tbl_px = [
+                                    (
+                                        int(round((tinfo["bbox"].x0 - ir.x0) * sx_p)),
+                                        int(round((tinfo["bbox"].y0 - ir.y0) * sy_p)),
+                                        int(round((tinfo["bbox"].x1 - ir.x0) * sx_p)),
+                                        int(round((tinfo["bbox"].y1 - ir.y0) * sy_p)),
+                                    )
+                                    for tinfo in tables
+                                    if tinfo["bbox"].intersects(ir)
+                                ]
+                                if ocr_px or tbl_px:
+                                    mask = build_tight_text_erase_mask(pil_rgb, ocr_px, tbl_px)
+                                    pil_im = inpaint_text_regions(pil_rgb, mask)
+                            data = _optimize_pil_image_bytes(
+                                pil_im,
+                                display_w_pt=float(ir.width) * page_scale,
+                                display_h_pt=float(ir.height) * page_scale,
+                            )
+                            stream = io.BytesIO(data)
+                            stream.seek(0)
+
+                    if stream is None:
+                        stream = _extract_image_stream(
+                            doc_pdf,
+                            xref,
+                            display_w_pt=float(ir.width) * page_scale,
+                            display_h_pt=float(ir.height) * page_scale,
+                            cache=img_cache,
+                        )
+                    if stream is None:
+                        continue
+
+                    if has_bleed and raw_ir.width > 0 and raw_ir.height > 0:
+                        src_rect = (
+                            int(round(max(0.0, (ir.x0 - raw_ir.x0) / raw_ir.width) * 100000)),
+                            int(round(max(0.0, (ir.y0 - raw_ir.y0) / raw_ir.height) * 100000)),
+                            int(round(max(0.0, (raw_ir.x1 - ir.x1) / raw_ir.width) * 100000)),
+                            int(round(max(0.0, (raw_ir.y1 - ir.y1) / raw_ir.height) * 100000)),
+                        )
+
+                    r_id, _img = word_doc.part.get_or_add_image(stream)
+                    ix_emu = max(0, int(round((float(ir.x0) - float(pr.x0)) * page_scale * EMU_PER_PT)))
+                    iy_emu = max(0, int(round((float(ir.y0) - float(pr.y0)) * page_scale * EMU_PER_PT)))
+                    iw_emu = max(12700, int(round(float(ir.width) * page_scale * EMU_PER_PT)))
+                    ih_emu = max(12700, int(round(float(ir.height) * page_scale * EMU_PER_PT)))
+                    pic_el = _make_anchored_picture_drawing(
+                        r_id,
+                        ix_emu,
+                        iy_emu,
+                        iw_emu,
+                        ih_emu,
+                        docpr_id,
+                        15 if is_bg_scan else z_cursor,
+                        behind=is_bg_scan,
+                        name_prefix="Image",
+                        src_rect=src_rect,
+                    )
+                    r_pic = anchor_p.add_run()
+                    r_pic._r.append(pic_el)
+                    docpr_id += 1
+                    z_cursor += 32
+                elif kind == "inline":
+                    mr = payload
                     try:
                         bio = _extract_inline_graphic_stream(page, mr, dpi=240)
                         if bio is None:
                             continue
                         r_id, _img = word_doc.part.get_or_add_image(bio)
-                        ix_emu = max(0, int(round((float(mr.x0) - float(pr.x0)) * EMU_PER_PT)))
-                        iy_emu = max(0, int(round((float(mr.y0) - float(pr.y0)) * EMU_PER_PT)))
-                        iw_emu = max(12700, int(round(float(mr.width) * EMU_PER_PT)))
-                        ih_emu = max(12700, int(round(float(mr.height) * EMU_PER_PT)))
-                        # Place inline logos right above shapes so white vector accents stay visible if needed
+                        ix_emu = max(0, int(round((float(mr.x0) - float(pr.x0)) * page_scale * EMU_PER_PT)))
+                        iy_emu = max(0, int(round((float(mr.y0) - float(pr.y0)) * page_scale * EMU_PER_PT)))
+                        iw_emu = max(12700, int(round(float(mr.width) * page_scale * EMU_PER_PT)))
+                        ih_emu = max(12700, int(round(float(mr.height) * page_scale * EMU_PER_PT)))
                         pic_el = _make_anchored_picture_drawing(
                             r_id, ix_emu, iy_emu, iw_emu, ih_emu, docpr_id, z_cursor, behind=False, name_prefix="InlineGraphic"
                         )
                         r_pic = anchor_p.add_run()
                         r_pic._r.append(pic_el)
                         docpr_id += 1
-                        z_cursor += 64
+                        z_cursor += 32
                     except Exception:
                         pass
 
@@ -1405,6 +2019,7 @@ def _build_native_editable_docx(pdf_path: str, out_docx: str, tmp_dir: str) -> b
                 if tinfo.get("is_raster_table") and tinfo.get("raster_cell_lines"):
                     for k, v in tinfo["raster_cell_lines"].items():
                         cell_lines[k] = list(v)
+                digital_cell_lines: dict[tuple[int, int], list[dict[str, Any]]] = {}
                 hmerge = tinfo.get("hmerge")
                 for li, ln in enumerate(visual_lines):
                     if li in consumed_line_indices:
@@ -1413,28 +2028,42 @@ def _build_native_editable_docx(pdf_path: str, out_docx: str, tmp_dir: str) -> b
                     lcx = (lx0 + lx1) * 0.5
                     lcy = (ly0 + ly1) * 0.5
                     if (tb.x0 - 3.0) <= lcx <= (tb.x1 + 3.0) and (tb.y0 - 3.0) <= lcy <= (tb.y1 + 3.0):
-                        # Find exact (r_i, c_i) cell
-                        r_hit = min(R - 1, max(0, next((i for i in range(R) if row_ys[i] - 2.0 <= lcy <= row_ys[i + 1] + 2.0), 0)))
-                        c_hit = min(C - 1, max(0, next((j for j in range(C) if col_xs[j] - 2.0 <= lcx <= col_xs[j + 1] + 2.0), 0)))
-                        # If cell is part of a vertical or horizontal merge, route text to the master cell!
-                        while r_hit > 0 and vmerge[r_hit][c_hit] == "continue":
-                            r_hit -= 1
-                        if hmerge:
-                            while c_hit > 0 and hmerge[r_hit][c_hit] == 0:
-                                c_hit -= 1
-                        if not tinfo.get("is_raster_table"):
+                        r_hit = next((i for i in range(R) if row_ys[i] - 2.0 <= lcy <= row_ys[i + 1] + 2.0), None)
+                        if r_hit is None:
+                            r_hit = min(range(R), key=lambda i: abs(lcy - (row_ys[i] + row_ys[i + 1]) * 0.5))
+                        c_hit = next((j for j in range(C) if col_xs[j] - 2.0 <= lcx <= col_xs[j + 1] + 2.0), None)
+                        if c_hit is None:
+                            c_hit = min(range(C), key=lambda j: abs(lcx - (col_xs[j] + col_xs[j + 1]) * 0.5))
+                        for _ in range(2):
+                            while r_hit > 0 and vmerge[r_hit][c_hit] == "continue":
+                                r_hit -= 1
+                            if hmerge:
+                                while c_hit > 0 and hmerge[r_hit][c_hit] == 0:
+                                    c_hit -= 1
+                        if tinfo.get("is_raster_table"):
+                            spans = ln.get("spans") or []
+                            is_clean_digital = bool(spans) and not any(
+                                sp.get("_rescued") or sp.get("_scanned") for sp in spans
+                            ) and not is_garbled_text("".join(str(sp.get("text") or "") for sp in spans))
+                            if is_clean_digital:
+                                digital_cell_lines.setdefault((r_hit, c_hit), []).append(ln)
+                        else:
                             cell_lines.setdefault((r_hit, c_hit), []).append(ln)
                         consumed_line_indices.add(li)
 
+                if tinfo.get("is_raster_table") and digital_cell_lines:
+                    for cell_key, dig_lns in digital_cell_lines.items():
+                        cell_lines[cell_key] = dig_lns
+
                 if tinfo["buildable"]:
-                    # TRUE NATIVE EDITABLE WORD TABLE (<w:tbl>)!
-                    tbl_el = _make_native_word_table_drawing(tinfo, cell_lines, pr, docpr_id, z_cursor)
+                    tbl_el = _make_native_word_table_drawing(
+                        tinfo, cell_lines, pr, docpr_id, z_cursor, page_scale=page_scale
+                    )
                     r_tbl = anchor_p.add_run()
                     r_tbl._r.append(tbl_el)
                     docpr_id += 1
                     z_cursor += 1024
                 else:
-                    # Complex artistic table fallback: crisp cropped design image of ONLY this table + editable TextBox inside EVERY cell!
                     design_full = render_page_design_only_image(doc_pdf, pi, dpi=220)
                     if design_full is not None:
                         sx = design_full.width / max(1.0, float(pr.width))
@@ -1449,17 +2078,20 @@ def _build_native_editable_docx(pdf_path: str, out_docx: str, tmp_dir: str) -> b
                             crop_im = design_full.crop(crop_box)
                             bio = io.BytesIO(
                                 _optimize_pil_image_bytes(
-                                    crop_im, display_w_pt=float(tb.width), display_h_pt=float(tb.height), target_dpi=220.0
+                                    crop_im,
+                                    display_w_pt=float(tb.width) * page_scale,
+                                    display_h_pt=float(tb.height) * page_scale,
+                                    target_dpi=220.0,
                                 )
                             )
                             bio.seek(0)
                             r_id, _img = word_doc.part.get_or_add_image(bio)
                             pic_el = _make_anchored_picture_drawing(
                                 r_id,
-                                max(0, int(round((tb.x0 - pr.x0) * EMU_PER_PT))),
-                                max(0, int(round((tb.y0 - pr.y0) * EMU_PER_PT))),
-                                max(12700, int(round(tb.width * EMU_PER_PT))),
-                                max(12700, int(round(tb.height * EMU_PER_PT))),
+                                max(0, int(round((tb.x0 - pr.x0) * page_scale * EMU_PER_PT))),
+                                max(0, int(round((tb.y0 - pr.y0) * page_scale * EMU_PER_PT))),
+                                max(12700, int(round(tb.width * page_scale * EMU_PER_PT))),
+                                max(12700, int(round(tb.height * page_scale * EMU_PER_PT))),
                                 docpr_id,
                                 z_cursor,
                                 behind=False,
@@ -1469,20 +2101,32 @@ def _build_native_editable_docx(pdf_path: str, out_docx: str, tmp_dir: str) -> b
                             r_pic._r.append(pic_el)
                             docpr_id += 1
                             z_cursor += 256
-                    # Place an editable TextBox inside EVERY cell (filled or empty!)
                     for r_i in range(R):
                         for c_i in range(C):
                             if vmerge[r_i][c_i] == "continue":
                                 continue
+                            if hmerge and hmerge[r_i][c_i] == 0:
+                                continue
                             r_end = r_i + 1
                             while r_end < R and vmerge[r_end][c_i] == "continue":
                                 r_end += 1
+                            c_span = int(hmerge[r_i][c_i]) if hmerge else 1
+                            c_end = min(C, c_i + max(1, c_span))
                             lns = cell_lines.get((r_i, c_i))
                             if lns:
-                                tb_el = _make_editable_word_textbox_drawing(lns, pr, docpr_id, z_cursor)
+                                tb_el = _make_editable_word_textbox_drawing(
+                                    lns, pr, docpr_id, z_cursor, page_scale=page_scale
+                                )
                             else:
                                 tb_el = _make_empty_cell_textbox_drawing(
-                                    col_xs[c_i], row_ys[r_i], col_xs[c_i + 1], row_ys[r_end], pr, docpr_id, z_cursor
+                                    col_xs[c_i],
+                                    row_ys[r_i],
+                                    col_xs[c_end],
+                                    row_ys[r_end],
+                                    pr,
+                                    docpr_id,
+                                    z_cursor,
+                                    page_scale=page_scale,
                                 )
                             if tb_el is not None:
                                 r_tb = anchor_p.add_run()
@@ -1495,7 +2139,7 @@ def _build_native_editable_docx(pdf_path: str, out_docx: str, tmp_dir: str) -> b
             groups = _group_lines_into_textboxes(remaining_lines)
             z_cursor = max(z_cursor + 2000, 251659264)
             for g in groups:
-                tb_el = _make_editable_word_textbox_drawing(g, pr, docpr_id, z_cursor)
+                tb_el = _make_editable_word_textbox_drawing(g, pr, docpr_id, z_cursor, page_scale=page_scale)
                 if tb_el is not None:
                     tb_run = anchor_p.add_run()
                     tb_run._r.append(tb_el)
