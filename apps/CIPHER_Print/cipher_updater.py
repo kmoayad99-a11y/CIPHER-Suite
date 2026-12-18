@@ -110,13 +110,17 @@ def _prompt_and_relaunch(app_dir: str, app_name: str, new_ver: str, stage: str) 
         MB_YESNO = 0x04
         MB_ICONINFORMATION = 0x40
         MB_TOPMOST = 0x40000
+        MB_RIGHT = 0x80000
+        MB_RTLREADING = 0x100000
         IDYES = 6
         msg = (
-            f"طھظ… طھط­ظ…ظٹظ„ طھط­ط¯ظٹط« ط¬ط¯ظٹط¯ ظ„طھط·ط¨ظٹظ‚ {app_name} (ط§ظ„ط¥طµط¯ط§ط± {new_ver}).\n\n"
-            "ظ‡ظ„ طھط±ظٹط¯ طھط«ط¨ظٹطھظ‡ ظˆط¥ط¹ط§ط¯ط© ظپطھط­ ط§ظ„طھط·ط¨ظٹظ‚ ط§ظ„ط¢ظ†طں\n"
-            "(ط¥ط°ط§ ط§ط®طھط±طھ ظ„ط§طŒ ط³ظٹطھظ… طھط·ط¨ظٹظ‚ظ‡ طھظ„ظ‚ط§ط¦ظٹط§ظ‹ ط¹ظ†ط¯ ظپطھط­ ط§ظ„طھط·ط¨ظٹظ‚ ظپظٹ ط§ظ„ظ…ط±ط© ط§ظ„ظ‚ط§ط¯ظ…ط©.)"
+            f"تم تحميل تحديث جديد لتطبيق {app_name} (الإصدار {new_ver}).\n\n"
+            "هل تريد تثبيته وإعادة فتح التطبيق الآن؟\n"
+            "(إذا اخترت لا، سيتم تطبيقه تلقائياً عند فتح التطبيق في المرة القادمة.)"
         )
-        rc = ctypes.windll.user32.MessageBoxW(0, msg, f"طھط­ط¯ظٹط« {app_name}", MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST)
+        rc = ctypes.windll.user32.MessageBoxW(
+            0, msg, f"تحديث {app_name}", MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST | MB_RIGHT | MB_RTLREADING
+        )
         if rc != IDYES:
             return
     except Exception:

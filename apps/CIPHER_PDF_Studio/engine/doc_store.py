@@ -397,7 +397,7 @@ class DocumentStore:
     ) -> None:
         if self._closed or (not pages and not thumbs):
             return
-        eff_scale = round(max(0.25, min(4.0, float(scale))) * 20.0) / 20.0
+        eff_scale = round(max(0.05, min(4.0, float(scale))) * 20.0) / 20.0
         fmt_norm = "jpg" if str(fmt).lower() in ("jpg", "jpeg") else "png"
         jobs: List[Tuple[int, str, float, bool, str]] = []
         with self._lock:
@@ -1537,7 +1537,7 @@ class DocumentStore:
         page_key: Optional[str] = None,
     ) -> bytes:
         fmt_norm = "jpg" if str(fmt).lower() in ("jpg", "jpeg") else "png"
-        eff_scale = 1.0 if is_thumb else (round(max(0.25, min(4.0, float(scale))) * 20.0) / 20.0)
+        eff_scale = 1.0 if is_thumb else (round(max(0.05, min(4.0, float(scale))) * 20.0) / 20.0)
         tag = f"{'th' if is_thumb else 'pg'}_{eff_scale:.2f}_{fmt_norm}"
 
         resolved_pno = max(1, int(page_num_1based))

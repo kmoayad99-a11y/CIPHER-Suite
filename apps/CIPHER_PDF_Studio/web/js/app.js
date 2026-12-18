@@ -202,7 +202,17 @@
   }
 
   function calcRenderScale(zoomVal) {
-    return Math.round(Math.min(3.5, Math.max(0.6, zoomVal * 1.45)) * 20) / 20;
+    return Math.round(Math.min(3.5, Math.max(0.1, zoomVal * 1.45)) * 20) / 20;
+  }
+
+  function calcPageDisplaySize(pgInfo, zoomVal) {
+    var pw = Math.max(1, Number(pgInfo && pgInfo.width_pt) || 595);
+    var ph = Math.max(1, Number(pgInfo && pgInfo.height_pt) || 842);
+    var z = Math.max(0.03, Number(zoomVal) || 1.0);
+    return {
+      w: Math.max(24, Math.round(pw * z * 1.15)),
+      h: Math.max(24, Math.round(ph * z * 1.15))
+    };
   }
 
   function warmPageUrl(url) {
@@ -523,8 +533,9 @@
       if (existingSheet && existingSheet.classList.contains("page-sheet")) {
         var spno = pageIndices[0];
         var spg = doc.pages[spno - 1];
-        var sDispW = Math.max(120, Math.round(spg.width_pt * state.zoom * 1.15));
-        var sDispH = Math.max(120, Math.round(spg.height_pt * state.zoom * 1.15));
+        var sDisp = calcPageDisplaySize(spg, state.zoom);
+        var sDispW = sDisp.w;
+        var sDispH = sDisp.h;
         var sKey = pageKeyFor(doc, spno);
         var sSrc = pageUrlFor(doc, spno, renderScale);
         var sThumb = thumbUrlFor(doc, spno);
@@ -538,7 +549,7 @@
         if (existingSheet.style.width !== sDispW + "px") existingSheet.style.width = sDispW + "px";
         if (existingSheet.style.height !== sDispH + "px") existingSheet.style.height = sDispH + "px";
         var existingImg = existingSheet.querySelector("img");
-        var curImgSrc = existingImg ? existingImg.getAttribute("src") : "";
+        var curImgSrc = (existingImg && existingImg.getAttribute("src")) || "";
         var alreadySame = Boolean(existingImg && curImgSrc === sSrc);
         var cachedPre = pageImgCache.get(sSrc);
         var isBlobSrc = sSrc.indexOf("blob:") === 0;
@@ -620,8 +631,9 @@
           var kpno = pageIndices[sk];
           var kpg = doc.pages[kpno - 1];
           var kkey = pageKeyFor(doc, kpno);
-          var kDispW = Math.max(120, Math.round(kpg.width_pt * state.zoom * 1.15));
-          var kDispH = Math.max(120, Math.round(kpg.height_pt * state.zoom * 1.15));
+          var kDisp = calcPageDisplaySize(kpg, state.zoom);
+          var kDispW = kDisp.w;
+          var kDispH = kDisp.h;
           var kSrc = pageUrlFor(doc, kpno, renderScale);
           var kBoxes = [];
           if (state.searchHits && state.searchHits.matches) {
@@ -677,8 +689,9 @@
       for (var m = 0; m < pageIndices.length; m++) {
         var mpno = pageIndices[m];
         var mpg = doc.pages[mpno - 1];
-        var mDispW = Math.max(120, Math.round(mpg.width_pt * state.zoom * 1.15));
-        var mDispH = Math.max(120, Math.round(mpg.height_pt * state.zoom * 1.15));
+        var mDisp = calcPageDisplaySize(mpg, state.zoom);
+        var mDispW = mDisp.w;
+        var mDispH = mDisp.h;
         var mSrc = pageUrlFor(doc, mpno, renderScale);
         var mBoxes = [];
         if (state.searchHits && state.searchHits.matches) {
@@ -706,8 +719,9 @@
         var fpno = pageIndices[fk];
         var fpg = doc.pages[fpno - 1];
         var fkey = pageKeyFor(doc, fpno);
-        var fDispW = Math.max(120, Math.round(fpg.width_pt * state.zoom * 1.15));
-        var fDispH = Math.max(120, Math.round(fpg.height_pt * state.zoom * 1.15));
+        var fDisp = calcPageDisplaySize(fpg, state.zoom);
+        var fDispW = fDisp.w;
+        var fDispH = fDisp.h;
         var fSrc = pageUrlFor(doc, fpno, renderScale);
         var fBoxes = [];
         if (state.searchHits && state.searchHits.matches) {
@@ -752,8 +766,9 @@
     for (var k = 0; k < pageIndices.length; k++) {
       var pno = pageIndices[k];
       var pgInfo = doc.pages[pno - 1];
-      var dispW = Math.max(120, Math.round(pgInfo.width_pt * state.zoom * 1.15));
-      var dispH = Math.max(120, Math.round(pgInfo.height_pt * state.zoom * 1.15));
+      var disp = calcPageDisplaySize(pgInfo, state.zoom);
+      var dispW = disp.w;
+      var dispH = disp.h;
       var src = pageUrlFor(doc, pno, renderScale);
       var sBoxes = [];
       if (state.searchHits && state.searchHits.matches) {
@@ -773,10 +788,10 @@
    */
   function applyStageZoom(targetZoom, anchorClientX, anchorClientY) {
     var doc = state.activeDocInfo;
-    var newZoom = Math.max(0.25, Math.min(4.0, +targetZoom.toFixed(3)));
+    var newZoom = Math.max(0.03, Math.min(4.0, +targetZoom.toFixed(3)));
     if (Math.abs(newZoom - state.zoom) < 0.001) return;
     state.zoom = newZoom;
-    $("lbl-zoom").textContent = Math.round(state.zoom * 100) + "%";
+    $("lbl-zoom").textContent = Math.max(1, Math.round(state.zoom * 100)) + "%";
     if (!doc) return;
 
     var stage = $("pdf-stage");
@@ -809,8 +824,9 @@
       var pno = parseInt(sheetEl.getAttribute("data-pno"), 10);
       var pgInfo = doc.pages[pno - 1];
       if (!pgInfo) return;
-      var dispW = Math.max(120, Math.round(pgInfo.width_pt * state.zoom * 1.15));
-      var dispH = Math.max(120, Math.round(pgInfo.height_pt * state.zoom * 1.15));
+      var disp = calcPageDisplaySize(pgInfo, state.zoom);
+      var dispW = disp.w;
+      var dispH = disp.h;
       sheetEl.style.width = dispW + "px";
       sheetEl.style.height = dispH + "px";
       var imgEl = sheetEl.querySelector("img");
@@ -860,6 +876,31 @@
         loader.src = nextSrc;
       });
     }, 110);
+  }
+
+  function fitCurrentPageToStage() {
+    var doc = state.activeDocInfo;
+    var stage = $("pdf-stage");
+    if (!doc || !stage || !doc.pages || doc.pages.length === 0) return;
+    var pno = Math.max(1, Math.min(doc.page_count || doc.pages.length, state.currentPage || 1));
+    var pg = doc.pages[pno - 1] || doc.pages[0];
+    if (!pg) return;
+    var cs = (typeof global.getComputedStyle === "function") ? global.getComputedStyle(stage) : null;
+    var padX = cs ? ((parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0)) : 40;
+    var padY = cs ? ((parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0)) : 40;
+    var availW = Math.max(100, (stage.clientWidth || 800) - padX - 4);
+    var availH = Math.max(100, (stage.clientHeight || 600) - padY - 4);
+    var pw = Math.max(1, Number(pg.width_pt) || 595);
+    var ph = Math.max(1, Number(pg.height_pt) || 842);
+    var fitZ = Math.min(availW / (pw * 1.15), availH / (ph * 1.15));
+    var clamped = Math.max(0.03, Math.min(4.0, +fitZ.toFixed(3)));
+    applyStageZoom(clamped);
+    if (state.viewMode === "scroll") {
+      scrollStageToPage(pno);
+    } else {
+      stage.scrollLeft = 0;
+      stage.scrollTop = 0;
+    }
   }
 
   function isEditableTarget(el) {
@@ -2513,6 +2554,7 @@
     else if (action === "search") { var sEl = $("inp-search"); if (sEl) { sEl.focus(); sEl.select(); } }
     else if (action === "zoom-in") applyStageZoom(state.zoom * 1.15);
     else if (action === "zoom-out") applyStageZoom(state.zoom / 1.15);
+    else if (action === "zoom-fit") fitCurrentPageToStage();
     else if (action === "zoom-reset") applyStageZoom(1.0);
     else if (action === "toggle-boxes") $("btn-toggle-boxes").click();
     else if (action === "toggle-thumbs") toggleThumbsPane();
@@ -2712,7 +2754,7 @@
     $("btn-zoom-in").addEventListener("click", function () {
       applyStageZoom(state.zoom + 0.15);
     });
-    $("lbl-zoom").title = "انقر لإعادة التكبير إلى 100% — أو استخدم Ctrl + عجلة الماوس فوق الصفحة";
+    $("lbl-zoom").title = "انقر لإعادة التكبير إلى 100% — أو اضغط Ctrl+0 لملاءمة الصفحة في العرض";
     $("lbl-zoom").addEventListener("click", function () {
       applyStageZoom(1.0);
     });
@@ -2952,9 +2994,10 @@
         if (!modalOpen && state.activeDocInfo) applyStageZoom(state.zoom / 1.15);
         return;
       }
-      if (mod && (e.key === "0" || code === "Digit0" || code === "Numpad0")) {
+      if (mod && (e.key === "0" || e.key === "٠" || code === "Digit0" || code === "Numpad0")) {
         e.preventDefault();
-        if (!modalOpen && state.activeDocInfo) applyStageZoom(1.0);
+        e.stopPropagation();
+        if (!modalOpen && state.activeDocInfo) fitCurrentPageToStage();
         return;
       }
 
