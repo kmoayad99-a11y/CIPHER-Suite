@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CIPHER Drop</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app" class="shelf-shell">
+    <!-- Full-Window Drag Overlay -->
+    <div id="drop-overlay" class="drop-overlay hidden">
+      <div class="drop-overlay-inner">
+        <div class="drop-overlay-icon">
+          <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12" />
+            <path d="m7 10 5 5 5-5" />
+            <path d="M4 17v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1" />
+          </svg>
+        </div>
+        <div class="drop-overlay-title">أفلت الملف هنا على الرفّ</div>
+        <div class="drop-overlay-sub">سيتم التعرّف على الصيغة تلقائياً وإخفاؤها من خيارات التحويل</div>
+      </div>
+    </div>
+
+    <!-- Compact Floating Titlebar (Native Win32 HTCAPTION drag; controls cleanly clickable) -->
+    <header id="topbar" class="topbar">
+      <div class="brand">
+        <img src="../assets/cipher_logo_dark.png" alt="CP" class="brand-logo" onerror="this.style.display='none'" />
+        <div class="brand-text">
+          <span class="brand-name">CIPHER <b>Drop</b></span>
+          <span class="brand-sub">الرفّ الذكي • تحويل قابل للتعديل 100%</span>
+        </div>
+      </div>
+
+      <div class="win-controls">
+        <select id="sel-drag-mod" class="ctrl-select active" title="اختر زر الاختصار لفتح الرفّ أثناء سحب أي ملف (مثل الماك)">
+          <option value="any">Alt/Shift/Ctrl + سحب</option>
+          <option value="alt">Alt + سحب</option>
+          <option value="shift">Shift + سحب</option>
+          <option value="ctrl">Ctrl + سحب</option>
+          <option value="off">بدون زر</option>
+        </select>
+        <button id="btn-shake" class="ctrl-pill active" title="هزّ الماوس أثناء سحب ملف لفتح الرفّ تلقائياً">
+          <span class="dot"></span>
+          <span>هزّ</span>
+        </button>
+        <button id="btn-pin" class="ctrl-icon active" title="تثبيت الرفّ فوق جميع النوافذ">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 17v5" />
+            <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1V3H8v2a1 1 0 0 1 1 1z" />
+          </svg>
+        </button>
+        <button id="btn-theme" class="ctrl-icon" title="تبديل المظهر الفاتح / الداكن">
+          <svg id="icon-sun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <svg id="icon-moon" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+        </button>
+        <button id="btn-hide" class="ctrl-icon" title="إخفاء للخلفية (يبقى شغالاً — Ctrl+Shift+D أو سحب ملف لفتحه فوراً)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Scrollable Shelf Body -->
+    <main class="shelf-body">
+      <!-- Magnetic Drop Zone -->
+      <section id="drop-zone" class="drop-zone" role="button" tabindex="0">
+        <div class="dz-icon">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v11" />
+            <path d="m8 10 4 4 4-4" />
+            <path d="M4 16.5V18a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1.5" />
+          </svg>
+        </div>
+        <div class="dz-copy">
+          <div class="dz-title">اسحب أي ملف وأفلته هنا</div>
+          <div class="dz-hint">AI • PDF • PPTX • DOCX • XLSX • SVG • صور — أو اضغط للاختيار</div>
+        </div>
+      </section>
+
+      <!-- Active Shelf Files -->
+      <section id="files-section" class="section hidden">
+        <div class="sec-head">
+          <div class="sec-title">
+            <span>ملفات الرفّ</span>
+            <span id="files-count" class="count-pill">0</span>
+          </div>
+          <button id="btn-clear-shelf" class="text-btn">مسح الرفّ</button>
+        </div>
+        <div id="files-list" class="files-list"></div>
+      </section>
+
+      <!-- Live Progress Banner -->
+      <section id="progress-box" class="progress-box hidden">
+        <div class="progress-row">
+          <span class="spinner"></span>
+          <span id="progress-label" class="progress-label">جاري التحويل...</span>
+        </div>
+        <div class="progress-track">
+          <div id="progress-fill" class="progress-fill"></div>
+        </div>
+      </section>
+
+      <!-- Smart Dynamic Target Grid (Auto-Hides Source Format!) -->
+      <section id="targets-section" class="section hidden">
+        <div class="sec-head">
+          <div class="sec-title">
+            <span>تحويل قابل للتعديل 100%</span>
+          </div>
+          <span id="hidden-fmt-badge" class="hidden-fmt-badge hidden"></span>
+        </div>
+        <div id="targets-grid" class="targets-grid"></div>
+
+        <!-- Quick Actions -->
+        <div id="quick-actions" class="quick-actions"></div>
+
+        <!-- Sibling CIPHER Apps Handoff -->
+        <div id="sibling-bar" class="sibling-bar hidden">
+          <button id="btn-send-print" class="sibling-btn hidden" title="إرسال الملفات مباشرة إلى CIPHER Print للطباعة">
+            <span>🖨️ إرسال لـ CIPHER Print</span>
+          </button>
+          <button id="btn-send-pdf" class="sibling-btn hidden" title="فتح الملفات في CIPHER PDF Studio">
+            <span>📄 فتح في PDF Studio</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Converted Results Shelf -->
+      <section id="results-section" class="section hidden">
+        <div class="sec-head">
+          <div class="sec-title">
+            <span>الملفات المحوّلة الجاهزة</span>
+            <span class="saved-tag">✓ حُفظت بجانب الأصل</span>
+          </div>
+          <button id="btn-clear-results" class="text-btn">إخفاء</button>
+        </div>
+        <div id="results-list" class="results-list"></div>
+      </section>
+
+      <!-- Empty Shortcuts Guide -->
+      <section id="guide-section" class="guide-box">
+        <div class="guide-item">
+          <span id="guide-mod-key" class="guide-k">Alt + سحب</span>
+          <span class="guide-v">اضغط الزر واسحب أي ملف لتظهر لك قائمة الخيارات فوراً عند مؤشرك (مثل الماك!)</span>
+        </div>
+        <div class="guide-item">
+          <span class="guide-k">هزّ الماوس</span>
+          <span class="guide-v">أو هزّ الماوس يمين ويسار أثناء سحب الملف ليفتح الرفّ بجانبك</span>
+        </div>
+        <div class="guide-item">
+          <span class="guide-k">Ctrl+Shift+D</span>
+          <span class="guide-v">اختصار سريع لإظهار أو إخفاء الرفّ في أي وقت</span>
+        </div>
+      </section>
+    </main>
+
+    <!-- Floating Toast -->
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

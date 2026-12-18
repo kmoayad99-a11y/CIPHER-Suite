@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="ar" dir="rtl" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <title>CIPHER Bulk Names — تعبئة الأسماء بالجملة | CIPHER PRO</title>
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="title-row">
+        <div class="brand">
+          <img src="./assets/cipher_logo_dark.png" alt="CIPHER" class="cipher-plug-logo" />
+          <h1>تعبئة الأسماء بالجملة</h1>
+        </div>
+        <div class="brand-right-tools">
+          <span class="badge cipher-plug-badge">CIPHER Bulk Names</span>
+          <button type="button" id="cipherThemeToggle" class="cipher-theme-btn" title="تبديل المظهر (داكن / فاتح)">☀</button>
+        </div>
+      </div>
+      <div class="selection-bar">
+        <span id="selection-status" class="sel-text">جاري الفحص...</span>
+        <button id="btn-refresh" class="btn-icon" title="فحص الحقول والنص المحدد">↻ تحديث</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="names" role="tab">تعبئة الأسماء</button>
+      <button class="tab-btn" data-tab="serial" role="tab">الترقيم التسلسلي</button>
+    </nav>
+
+    <main class="tab-container">
+      <!-- Tab 1: Paste Names / Multi-Column -->
+      <section id="tab-names" class="tab-panel active">
+        <p class="hint">ألصق الأسماء من واتساب أو إكسل (سطر لكل اسم، أو | لعدة أعمدة).</p>
+
+        <div class="card-box">
+          <div class="card-header">
+            <span>قائمة البيانات</span>
+            <span id="b-stats" class="stats-pill">0 سطر • 1 عمود</span>
+          </div>
+          <textarea id="b-data" placeholder="مثال (سطر لكل اسم):&#10;أحمد محمد العتيبي&#10;سارة خالد القحطاني&#10;&#10;أو عدة أعمدة:&#10;فهد الدوسري | الأول ثانوي | ممتاز"></textarea>
+          <div class="row-actions">
+            <button id="btn-import-file" type="button" class="btn-secondary">استيراد TXT / CSV</button>
+            <button id="btn-clear-data" type="button" class="btn-secondary">مسح</button>
+            <input id="b-file-input" type="file" accept=".txt,.csv,.tsv" class="hidden" />
+          </div>
+          <div id="b-preview-wrap" class="hidden">
+            <table class="preview-table" id="b-preview-table"></table>
+          </div>
+        </div>
+
+        <button id="btn-run-names" class="btn-primary">توليد الأسماء وتعبئة التصميم</button>
+      </section>
+
+      <!-- Tab 2: Serial Numbers Generator -->
+      <section id="tab-serial" class="tab-panel">
+        <p class="hint">يولّد أرقاماً تسلسلية للتذاكر والكوبونات والشهادات تلقائياً.</p>
+
+        <div class="card-box">
+          <div class="three-col">
+            <div class="field-group">
+              <label for="n-start">من رقم</label>
+              <input id="n-start" type="number" value="1" step="1" />
+            </div>
+            <div class="field-group">
+              <label for="n-end">إلى رقم</label>
+              <input id="n-end" type="number" value="30" step="1" />
+            </div>
+            <div class="field-group">
+              <label for="n-pad">الخانات</label>
+              <input id="n-pad" type="number" value="3" min="1" max="8" step="1" />
+            </div>
+          </div>
+
+          <details class="adv-drawer">
+            <summary>⚙ بادئة / لاحقة / أرقام عربية</summary>
+            <div class="adv-body">
+              <div class="three-col">
+                <div class="field-group">
+                  <label for="n-step">الخطوة</label>
+                  <input id="n-step" type="number" value="1" min="1" step="1" />
+                </div>
+                <div class="field-group">
+                  <label for="n-prefix">بادئة</label>
+                  <input id="n-prefix" type="text" placeholder="VIP-" dir="ltr" />
+                </div>
+                <div class="field-group">
+                  <label for="n-suffix">لاحقة</label>
+                  <input id="n-suffix" type="text" placeholder="" dir="ltr" />
+                </div>
+              </div>
+              <label class="check-row">
+                <input id="n-arabic-digits" type="checkbox" />
+                <span>استخدام أرقام عربية (٠ ١ ٢ ٣)</span>
+              </label>
+            </div>
+          </details>
+
+          <div id="n-preview" class="serial-preview">001 , 002 , 003 ... 030</div>
+        </div>
+
+        <button id="btn-run-serial" class="btn-primary">توليد الترقيم التسلسلي الآن</button>
+      </section>
+
+      <!-- Shared Field Binding -->
+      <div class="card-box" style="margin-top: 8px;">
+        <div class="card-header">
+          <span>1. ربط النص في التصميم</span>
+          <button id="btn-unbind" type="button" class="btn-icon" title="إلغاء ربط كل النصوص">إلغاء الربط</button>
+        </div>
+        <div class="bind-row">
+          <select id="b-bind-tag">
+            <option value="COL1" selected>العمود 1 (الاسم الأساسي)</option>
+            <option value="COL2">العمود 2 (الصف / اللقب)</option>
+            <option value="COL3">العمود 3 (التقدير)</option>
+            <option value="COL4">العمود 4</option>
+            <option value="COL5">العمود 5</option>
+            <option value="SERIAL">الرقم التسلسلي</option>
+          </select>
+          <button id="btn-bind" type="button" class="btn-secondary accent-soft">ربط المحدد</button>
+        </div>
+        <div id="b-bound-fields" class="pills-list">
+          <span class="field-pill muted">حدد نصاً واضغط «ربط المحدد» (أو اكتب {الاسم})</span>
+        </div>
+      </div>
+
+      <!-- Shared Output & Advanced -->
+      <div class="card-box" style="margin-top: 8px;">
+        <div class="field-group">
+          <label for="b-output-mode">2. طريقة الإخراج</label>
+          <select id="b-output-mode">
+            <option value="artboards" selected>صفحة لكل اسم في نفس الملف (حتى 100)</option>
+            <option value="export_pdf_files">ملفات PDF منفصلة للطباعة (500+)</option>
+            <option value="export_png_files">صور PNG للواتساب (500+)</option>
+            <option value="layers">ليرات مستقلة في نفس الصفحة</option>
+          </select>
+        </div>
+
+        <div class="field-group hidden" id="b-export-dir-wrap">
+          <label for="b-export-dir">مجلد حفظ الملفات</label>
+          <div class="path-row">
+            <input id="b-export-dir" type="text" placeholder="اختر مجلداً..." readonly dir="ltr" />
+            <button id="btn-pick-folder" type="button" class="btn-secondary">اختيار...</button>
+          </div>
+        </div>
+
+        <details class="adv-drawer">
+          <summary>⚙ إعدادات متقدمة (الخط / الدقة / الترقيم)</summary>
+          <div class="adv-body">
+            <div class="two-col">
+              <div class="field-group" id="b-minscale-wrap">
+                <label for="b-min-scale">أدنى تصغير للخط (%)</label>
+                <input id="b-min-scale" type="number" value="60" min="25" max="100" step="5" />
+              </div>
+              <div class="field-group hidden" id="b-pngdpi-wrap">
+                <label for="b-png-dpi">دقة PNG (DPI)</label>
+                <input id="b-png-dpi" type="number" value="200" min="72" max="600" step="25" />
+              </div>
+            </div>
+            <div class="checks-stack" style="padding: 6px 8px;">
+              <label class="check-row">
+                <input id="b-autofit" type="checkbox" checked />
+                <span>تصغير الخط تلقائياً للأسماء الطويلة</span>
+              </label>
+              <label class="check-row">
+                <input id="b-skip-header" type="checkbox" />
+                <span>تجاهل السطر الأول (عناوين إكسل)</span>
+              </label>
+              <label class="check-row">
+                <input id="b-num-prefix" type="checkbox" checked />
+                <span>ترقيم اسم كل صفحة/ملف (001_الاسم)</span>
+              </label>
+            </div>
+          </div>
+        </details>
+      </div>
+    </main>
+
+    <footer id="status-bar" class="status-bar status-idle">جاهز لتعبئة الأسماء</footer>
+  </div>
+
+  <script src="./js/panel.js"></script>
+<script>
+(function(){
+  var k="cipher_plugin_theme";
+  function apply(m){
+    m=(m==="light")?"light":"dark";
+    document.documentElement.setAttribute("data-theme",m);
+    var b=document.getElementById("cipherThemeToggle");
+    if(b){b.textContent=m==="dark"?"☀":"☾";}
+  }
+  apply(localStorage.getItem(k)||"dark");
+  var btn=document.getElementById("cipherThemeToggle");
+  if(btn){btn.addEventListener("click",function(){
+    var cur=document.documentElement.getAttribute("data-theme")||"dark";
+    var nxt=cur==="dark"?"light":"dark";
+    localStorage.setItem(k,nxt);
+    apply(nxt);
+  });}
+})();
+</script>
+  <script src="js/cipher_updater.js"></script>
+</body>
+</html>

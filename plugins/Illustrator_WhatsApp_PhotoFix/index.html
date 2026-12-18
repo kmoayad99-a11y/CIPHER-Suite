@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="ar" dir="rtl" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <title>CIPHER Photo Fix — منقّي صور الواتساب | CIPHER PRO</title>
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="title-row">
+        <div class="brand">
+          <img src="./assets/cipher_logo_dark.png" alt="CIPHER" class="cipher-plug-logo" />
+          <h1>منقّي الصور والوثائق</h1>
+        </div>
+        <div class="brand-right-tools">
+          <span class="badge cipher-plug-badge">CIPHER Photo Fix</span>
+          <button type="button" id="cipherThemeToggle" class="cipher-theme-btn" title="تبديل المظهر (داكن / فاتح)">☀</button>
+        </div>
+      </div>
+      <div class="selection-bar">
+        <span id="selection-status" class="sel-text">جاري الفحص...</span>
+        <button id="btn-refresh" class="btn-icon" title="تحديث فحص الصورة المحددة">↻ تحديث</button>
+      </div>
+      <div class="dpi-bar">
+        <span class="dpi-label">دقة الطباعة الحالية:</span>
+        <span id="dpi-badge" class="dpi-pill">—</span>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="enhance" role="tab">تنقية صور الواتساب</button>
+      <button class="tab-btn" data-tab="doc" role="tab">تنظيف تصوير الجوال</button>
+    </nav>
+
+    <main class="tab-container">
+      <!-- Tab 1: WhatsApp Photo Enhancer -->
+      <section id="tab-enhance" class="tab-panel active">
+        <div class="ai-pill-bar">⚡ AI فائق السرعة: 4xNomos8k SPAN + NAFNet + GFPGAN v1.4</div>
+        <p class="hint">ينظّف تكسّر الواتساب ويرفع الدقة والحدّة ويرمّم الوجوه تلقائياً للطباعة.</p>
+
+        <div class="field-group">
+          <label for="e-preset">نوع الصورة</label>
+          <select id="e-preset">
+            <option value="photo" selected>صورة شخصية / منتجات (توازن طبيعي)</option>
+            <option value="graphic">تصميم جرافيك / نصوص / لوقو</option>
+            <option value="print_boost">تعزيز ألوان وتباين للطباعة السريعة</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label>تكبير الدقة (Upscale)</label>
+          <div class="chips" id="e-scale-chips">
+            <button type="button" class="chip" data-scale="1">1x</button>
+            <button type="button" class="chip active" data-scale="2">2x</button>
+            <button type="button" class="chip" data-scale="3">3x</button>
+            <button type="button" class="chip" data-scale="4">4x</button>
+          </div>
+          <input id="e-upscale" type="hidden" value="2" />
+        </div>
+
+        <div class="checks-stack">
+          <label class="check-row">
+            <input id="e-replace" type="checkbox" checked />
+            <span>استبدال الصورة الحالية (أو نسخة بجانبها عند الإلغاء)</span>
+          </label>
+        </div>
+
+        <details class="adv-drawer">
+          <summary>⚙ إعدادات متقدمة (تنظيف / حدّة / ألوان)</summary>
+          <div class="adv-body">
+            <div class="field-group">
+              <div class="slider-header">
+                <label for="e-dejpeg">إزالة تكسّر الواتساب (De-JPEG)</label>
+                <span id="e-dejpeg-val" class="val-pill">5</span>
+              </div>
+              <input id="e-dejpeg" type="range" min="0" max="10" step="1" value="5" />
+            </div>
+
+            <div class="field-group">
+              <div class="slider-header">
+                <label for="e-sharpen">قوة الترميم وحدّة التفاصيل</label>
+                <span id="e-sharpen-val" class="val-pill">5</span>
+              </div>
+              <input id="e-sharpen" type="range" min="0" max="10" step="1" value="5" />
+            </div>
+
+            <div class="field-group">
+              <div class="slider-header">
+                <label for="e-color-boost">حيوية وتباين الطباعة</label>
+                <span id="e-color-val" class="val-pill">3</span>
+              </div>
+              <input id="e-color-boost" type="range" min="0" max="10" step="1" value="3" />
+            </div>
+          </div>
+        </details>
+
+        <button id="btn-run-enhance" class="btn-primary">✨ تنقية ورفع دقة الصورة بالذكاء الاصطناعي</button>
+      </section>
+
+      <!-- Tab 2: Mobile Camera Document / Stamp / Signature Cleaner -->
+      <section id="tab-doc" class="tab-panel">
+        <p class="hint">يسحب ظلال الكاميرا والصفار من صور التواقيع والأختام والأوراق ويفرّغها بدقة.</p>
+
+        <div class="field-group">
+          <label for="d-mode">نوع المعالجة</label>
+          <select id="d-mode">
+            <option value="signature_transparent" selected>تفريغ توقيع أو ختم (خلفية شفافة)</option>
+            <option value="paper_white">تبييض ورقة / مستند (خلفية بيضاء صافية)</option>
+            <option value="bw_print">أبيض وأسود حاد للطباعة والنسخ</option>
+          </select>
+        </div>
+
+        <div class="field-group" id="d-ink-wrap">
+          <label for="d-ink-color">لون التوقيع / الختم</label>
+          <select id="d-ink-color">
+            <option value="original" selected>الحفاظ على اللون الأصلي</option>
+            <option value="black">أسود طباعي صافي (K=100%)</option>
+            <option value="stamp_blue">أزرق أختام رسمي</option>
+          </select>
+        </div>
+
+        <div class="checks-stack">
+          <label class="check-row">
+            <input id="d-vectorize" type="checkbox" />
+            <span>تحويل التوقيع / الختم إلى فيكتور (Paths)</span>
+          </label>
+        </div>
+
+        <details class="adv-drawer">
+          <summary>⚙ إعدادات متقدمة للتنظيف</summary>
+          <div class="adv-body">
+            <div class="field-group">
+              <div class="slider-header">
+                <label for="d-bias">حساسية التقاط الحبر والتباين</label>
+                <span id="d-bias-val" class="val-pill">0</span>
+              </div>
+              <input id="d-bias" type="range" min="-20" max="20" step="1" value="0" />
+            </div>
+
+            <div class="field-group hidden" id="d-smooth-wrap">
+              <div class="slider-header">
+                <label for="d-smoothness">نعومة حواف الفيكتور</label>
+                <span id="d-smooth-val" class="val-pill">3</span>
+              </div>
+              <input id="d-smoothness" type="range" min="0" max="10" step="1" value="3" />
+            </div>
+
+            <div class="checks-stack">
+              <label class="check-row">
+                <input id="d-deskew" type="checkbox" checked />
+                <span>تعديل ميلان التصوير تلقائياً</span>
+              </label>
+              <label class="check-row">
+                <input id="d-trim" type="checkbox" checked />
+                <span>قص الهوامش البيضاء الزائدة</span>
+              </label>
+              <label class="check-row" id="d-replace-wrap">
+                <input id="d-replace" type="checkbox" checked />
+                <span>استبدال الصورة الأصلية بالنتيجة</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <button id="btn-run-doc" class="btn-primary">تنظيف ومعالجة الصورة</button>
+      </section>
+    </main>
+
+    <footer id="status-bar" class="status-bar status-idle">جاهز لتنقية الصور</footer>
+  </div>
+
+  <script src="./js/panel.js"></script>
+<script>
+(function(){
+  var k="cipher_plugin_theme";
+  function apply(m){
+    m=(m==="light")?"light":"dark";
+    document.documentElement.setAttribute("data-theme",m);
+    var b=document.getElementById("cipherThemeToggle");
+    if(b){b.textContent=m==="dark"?"☀":"☾";}
+  }
+  apply(localStorage.getItem(k)||"dark");
+  var btn=document.getElementById("cipherThemeToggle");
+  if(btn){btn.addEventListener("click",function(){
+    var cur=document.documentElement.getAttribute("data-theme")||"dark";
+    var nxt=cur==="dark"?"light":"dark";
+    localStorage.setItem(k,nxt);
+    apply(nxt);
+  });}
+})();
+</script>
+  <script src="js/cipher_updater.js"></script>
+</body>
+</html>

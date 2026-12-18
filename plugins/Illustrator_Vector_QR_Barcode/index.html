@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="ar" dir="rtl" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <title>CIPHER QR &amp; Barcode — مولّد QR والباركود | CIPHER PRO</title>
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="title-row">
+        <div class="brand">
+          <img src="./assets/cipher_logo_dark.png" alt="CIPHER" class="cipher-plug-logo" />
+          <h1>مولّد QR والباركود</h1>
+        </div>
+        <div class="brand-right-tools">
+          <span class="badge cipher-plug-badge">CIPHER QR &amp; Barcode</span>
+          <button type="button" id="cipherThemeToggle" class="cipher-theme-btn" title="تبديل المظهر (داكن / فاتح)">☀</button>
+        </div>
+      </div>
+      <div class="selection-bar">
+        <span id="canvas-status" class="sel-text">جاري الفحص...</span>
+        <button id="btn-refresh" class="btn-icon" title="تحديث حالة المستند">↻ تحديث</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="qr" role="tab">QR فيكتور</button>
+      <button class="tab-btn" data-tab="video" role="tab">QR فيديو</button>
+      <button class="tab-btn" data-tab="barcode" role="tab">باركود</button>
+    </nav>
+
+    <main class="tab-container">
+      <!-- Tab 1: Vector QR Generator -->
+      <section id="tab-qr" class="tab-panel active">
+        <div class="field-group">
+          <label for="q-preset">نوع الرمز</label>
+          <select id="q-preset">
+            <option value="url" selected>رابط موقع أو متجر إلكتروني</option>
+            <option value="whatsapp">محادثة واتساب مباشرة</option>
+            <option value="wifi">شبكة Wi-Fi (مقاهي ومحلات)</option>
+            <option value="vcard">بطاقة تواصل (vCard)</option>
+            <option value="location">موقع على خرائط قوقل</option>
+            <option value="text">نص حر / عربي</option>
+          </select>
+        </div>
+
+        <div id="q-fields-url" class="field-group">
+          <label for="q-url">الرابط (URL)</label>
+          <input id="q-url" type="text" value="https://example.com" dir="ltr" />
+        </div>
+
+        <div id="q-fields-whatsapp" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
+          <div class="field-group">
+            <label for="q-wa-phone">رقم الواتساب مع رمز الدولة</label>
+            <input id="q-wa-phone" type="text" placeholder="966501234567" dir="ltr" />
+          </div>
+          <div class="field-group">
+            <label for="q-wa-msg">رسالة ترحيب جاهزة (اختياري)</label>
+            <input id="q-wa-msg" type="text" placeholder="مرحباً، أود الاستفسار عن..." />
+          </div>
+        </div>
+
+        <div id="q-fields-wifi" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
+          <div class="two-col">
+            <div class="field-group">
+              <label for="q-wifi-ssid">اسم الشبكة (SSID)</label>
+              <input id="q-wifi-ssid" type="text" placeholder="Cafe_WiFi" dir="ltr" />
+            </div>
+            <div class="field-group">
+              <label for="q-wifi-auth">التشفير</label>
+              <select id="q-wifi-auth">
+                <option value="WPA" selected>WPA/WPA2</option>
+                <option value="WEP">WEP</option>
+                <option value="nopass">مفتوحة بدون كلمة سر</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="q-wifi-pass">كلمة المرور</label>
+            <input id="q-wifi-pass" type="text" dir="ltr" />
+          </div>
+        </div>
+
+        <div id="q-fields-vcard" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
+          <div class="two-col">
+            <div class="field-group">
+              <label for="q-vc-name">الاسم</label>
+              <input id="q-vc-name" type="text" placeholder="أحمد العتيبي" />
+            </div>
+            <div class="field-group">
+              <label for="q-vc-phone">رقم الجوال</label>
+              <input id="q-vc-phone" type="text" placeholder="+966500000000" dir="ltr" />
+            </div>
+          </div>
+          <div class="two-col">
+            <div class="field-group">
+              <label for="q-vc-org">المتجر / الشركة</label>
+              <input id="q-vc-org" type="text" />
+            </div>
+            <div class="field-group">
+              <label for="q-vc-email">البريد الإلكتروني</label>
+              <input id="q-vc-email" type="text" dir="ltr" />
+            </div>
+          </div>
+        </div>
+
+        <div id="q-fields-location" class="hidden field-group">
+          <label for="q-loc">الإحداثيات أو رابط الخريطة</label>
+          <input id="q-loc" type="text" placeholder="24.7136,46.6753 أو اسم المحل" dir="ltr" />
+        </div>
+
+        <div id="q-fields-text" class="hidden field-group">
+          <label for="q-raw-text">النص المراد تحويله لـ QR</label>
+          <textarea id="q-raw-text" placeholder="اكتب النص العربي أو الإنجليزي هنا..."></textarea>
+        </div>
+
+        <div class="field-group">
+          <label for="q-size-cm">المقاس (سم)</label>
+          <div class="inline-control">
+            <input id="q-size-cm" type="number" value="3.5" step="0.5" min="1" max="40" />
+            <div class="chips">
+              <button type="button" class="chip" data-target="q-size-cm" data-val="2.5">2.5</button>
+              <button type="button" class="chip active" data-target="q-size-cm" data-val="3.5">3.5</button>
+              <button type="button" class="chip" data-target="q-size-cm" data-val="5">5</button>
+              <button type="button" class="chip" data-target="q-size-cm" data-val="8">8</button>
+            </div>
+          </div>
+        </div>
+
+        <details class="adv-drawer">
+          <summary>⚙ إعدادات الشكل والألوان واللوقو</summary>
+          <div class="adv-body">
+            <div class="two-col">
+              <div class="field-group">
+                <label for="q-dot-style">شكل النقاط</label>
+                <select id="q-dot-style">
+                  <option value="square" selected>مربعات كلاسيك</option>
+                  <option value="rounded">حواف ناعمة</option>
+                  <option value="dots">نقاط دائرية</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="q-ec">تصحيح الخطأ</label>
+                <select id="q-ec">
+                  <option value="M" selected>M (متوسط 15%)</option>
+                  <option value="Q">Q (عالي 25%)</option>
+                  <option value="H">H (أقصى 30%)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div class="field-group">
+                <label for="q-color-mode">لون الطباعة</label>
+                <select id="q-color-mode">
+                  <option value="k100" selected>أسود صافي K=100%</option>
+                  <option value="white">أبيض صافي</option>
+                  <option value="custom">لون مخصص</option>
+                </select>
+              </div>
+              <div class="field-group hidden" id="q-custom-color-wrap">
+                <label for="q-custom-hex">اختر اللون</label>
+                <input id="q-custom-hex" type="color" value="#1e3a8a" />
+              </div>
+            </div>
+
+            <div class="checks-stack">
+              <label class="check-row">
+                <input id="q-white-bg" type="checkbox" checked />
+                <span>خلفية بيضاء مع هامش أمان</span>
+              </label>
+              <label class="check-row">
+                <input id="q-logo-cutout" type="checkbox" />
+                <span>تفريغ مساحة وسط الـ QR للوقو (H=30%)</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <div class="preview-card">
+          <div class="preview-header">
+            <span>معاينة فورية</span>
+            <span id="q-preview-meta" class="preview-meta">V1 • EC:M</span>
+          </div>
+          <div class="preview-stage">
+            <svg id="q-preview-svg" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"></svg>
+          </div>
+        </div>
+
+        <button id="btn-draw-qr" class="btn-primary">رسم QR فيكتور داخل إليستريتور</button>
+      </section>
+
+      <!-- Tab 2: Video to Vector QR -->
+      <section id="tab-video" class="tab-panel">
+        <div id="v-dropzone" class="dropzone">
+          <div class="dropzone-title">اسحب ملفات الفيديو وأفلتها هنا</div>
+          <div class="dropzone-sub">MP4 • MOV • M4V • WebM</div>
+          <button id="btn-v-pick" type="button" class="btn-secondary">اختيار فيديو من الجهاز</button>
+          <input id="v-file-input" type="file" multiple accept="video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi" class="hidden" />
+        </div>
+
+        <div class="queue-header hidden" id="v-queue-header">
+          <span id="v-queue-count">0 فيديو</span>
+          <button id="btn-v-clear" type="button" class="btn-secondary">مسح القائمة</button>
+        </div>
+        <div id="v-list" class="video-list"></div>
+
+        <div class="field-group">
+          <label for="v-urls">أو الصق روابط جاهزة (رابط بكل سطر)</label>
+          <textarea id="v-urls" placeholder="عرض المنتج | https://youtu.be/..." dir="ltr"></textarea>
+        </div>
+
+        <div class="field-group">
+          <label for="v-size-cm">مقاس كل QR (سم)</label>
+          <div class="inline-control">
+            <input id="v-size-cm" type="number" value="3.5" step="0.5" min="1" max="40" />
+            <div class="chips">
+              <button type="button" class="chip" data-target="v-size-cm" data-val="2.5">2.5</button>
+              <button type="button" class="chip active" data-target="v-size-cm" data-val="3.5">3.5</button>
+              <button type="button" class="chip" data-target="v-size-cm" data-val="5">5</button>
+              <button type="button" class="chip" data-target="v-size-cm" data-val="8">8</button>
+            </div>
+          </div>
+        </div>
+
+        <details class="adv-drawer">
+          <summary>⚙ إعدادات الرفع والشكل</summary>
+          <div class="adv-body">
+            <div class="field-group">
+              <label for="v-host">خدمة رفع الفيديو</label>
+              <select id="v-host">
+                <option value="catbox" selected>رفع مجاني تلقائي (Catbox — حتى 200 ميجا)</option>
+                <option value="cloudinary">حساب Cloudinary الخاص</option>
+              </select>
+            </div>
+
+            <div id="v-cloudinary-wrap" class="two-col hidden">
+              <div class="field-group">
+                <label for="v-cloud-name">Cloud Name</label>
+                <input id="v-cloud-name" type="text" placeholder="my-cloud-name" dir="ltr" />
+              </div>
+              <div class="field-group">
+                <label for="v-cloud-preset">Upload Preset</label>
+                <input id="v-cloud-preset" type="text" placeholder="unsigned_preset" dir="ltr" />
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div class="field-group">
+                <label for="v-dot-style">شكل النقاط</label>
+                <select id="v-dot-style">
+                  <option value="square" selected>مربعات كلاسيك</option>
+                  <option value="rounded">حواف ناعمة</option>
+                  <option value="dots">نقاط دائرية</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="v-color-mode">لون الطباعة</label>
+                <select id="v-color-mode">
+                  <option value="k100" selected>أسود صافي K=100%</option>
+                  <option value="white">أبيض صافي</option>
+                  <option value="custom">لون مخصص</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field-group hidden" id="v-custom-color-wrap">
+              <label for="v-custom-hex">اختر اللون</label>
+              <input id="v-custom-hex" type="color" value="#1e3a8a" />
+            </div>
+
+            <div class="checks-stack">
+              <label class="check-row">
+                <input id="v-play-icon" type="checkbox" checked />
+                <span>أيقونة تشغيل (▶) بالمنتصف</span>
+              </label>
+              <label class="check-row">
+                <input id="v-show-label" type="checkbox" checked />
+                <span>كتابة اسم الفيديو أسفل الـ QR</span>
+              </label>
+              <label class="check-row">
+                <input id="v-white-bg" type="checkbox" checked />
+                <span>خلفية بيضاء مع هامش أمان</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <div class="preview-card">
+          <div class="preview-header">
+            <span>معاينة QR الفيديو</span>
+            <span id="v-preview-meta" class="preview-meta">V2 • EC:H ▶</span>
+          </div>
+          <div class="preview-stage">
+            <svg id="v-preview-svg" viewBox="0 0 100 113" xmlns="http://www.w3.org/2000/svg"></svg>
+          </div>
+        </div>
+
+        <div class="field-group hidden" id="v-links-wrap">
+          <div class="queue-header">
+            <label for="v-links-out">روابط الفيديوهات المرفوعة</label>
+            <button id="btn-v-copy-links" type="button" class="btn-secondary">نسخ الروابط</button>
+          </div>
+          <textarea id="v-links-out" class="links-output" readonly></textarea>
+        </div>
+
+        <button id="btn-draw-video-qr" class="btn-primary">رفع ورسم QR الفيديو</button>
+      </section>
+
+      <!-- Tab 3: Vector Barcodes -->
+      <section id="tab-barcode" class="tab-panel">
+        <div class="field-group">
+          <label for="b-format">نوع الباركود</label>
+          <select id="b-format">
+            <option value="CODE128" selected>Code 128 (حروف وأرقام — الأكثر استخداماً)</option>
+            <option value="EAN13">EAN-13 (12 أو 13 رقم)</option>
+            <option value="UPCA">UPC-A (11 أو 12 رقم)</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label for="b-codes">الرقم / الكود (سطر لكل باركود)</label>
+          <textarea id="b-codes" dir="ltr">6281001234562</textarea>
+        </div>
+
+        <div class="bc-dims-row">
+          <div class="field-group">
+            <label for="b-w-cm" id="b-w-label">العرض (سم)</label>
+            <input id="b-w-cm" type="number" value="3.8" step="0.1" min="0.5" max="100" dir="ltr" />
+          </div>
+          <div class="field-group">
+            <label for="b-h-cm" id="b-h-label">الطول / الارتفاع (سم)</label>
+            <input id="b-h-cm" type="number" value="2.0" step="0.1" min="0.5" max="100" dir="ltr" />
+          </div>
+          <div class="field-group">
+            <label for="b-unit">الوحدة</label>
+            <select id="b-unit">
+              <option value="cm" selected>سم (cm)</option>
+              <option value="mm">مم (mm)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="chips bc-size-chips" id="bc-size-chips">
+          <button type="button" class="chip bc-size-chip active" data-bw="3.8" data-bh="2.0">3.8×2</button>
+          <button type="button" class="chip bc-size-chip" data-bw="5.0" data-bh="2.5">5×2.5</button>
+          <button type="button" class="chip bc-size-chip" data-bw="6.0" data-bh="3.0">6×3</button>
+          <button type="button" class="chip bc-size-chip" data-bw="8.0" data-bh="3.5">8×3.5</button>
+        </div>
+
+        <details class="adv-drawer">
+          <summary>⚙ إعدادات إضافية للباركود</summary>
+          <div class="adv-body">
+            <div class="checks-stack">
+              <label class="check-row">
+                <input id="b-show-text" type="checkbox" checked />
+                <span>كتابة رقم الباركود أسفل الخطوط</span>
+              </label>
+              <label class="check-row">
+                <input id="b-white-bg" type="checkbox" checked />
+                <span>إضافة خلفية بيضاء مع هوامش قراءة</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <div class="preview-card">
+          <div class="preview-header">
+            <span>معاينة فورية</span>
+            <span id="b-preview-meta" class="preview-meta">CODE128</span>
+          </div>
+          <div class="preview-stage">
+            <svg id="b-preview-svg" viewBox="0 0 220 90" xmlns="http://www.w3.org/2000/svg"></svg>
+          </div>
+        </div>
+
+        <button id="btn-draw-barcode" class="btn-primary">رسم الباركود فيكتور داخل إليستريتور</button>
+      </section>
+    </main>
+
+    <footer id="status-bar" class="status-bar status-idle">جاهز لرسم الرموز والباركود</footer>
+  </div>
+
+  <script src="./js/qr_barcode_core.js"></script>
+  <script src="./js/video_uploader.js"></script>
+  <script src="./js/panel.js"></script>
+<script>
+(function(){
+  var k="cipher_plugin_theme";
+  function apply(m){
+    m=(m==="light")?"light":"dark";
+    document.documentElement.setAttribute("data-theme",m);
+    var b=document.getElementById("cipherThemeToggle");
+    if(b){b.textContent=m==="dark"?"☀":"☾";}
+  }
+  apply(localStorage.getItem(k)||"dark");
+  var btn=document.getElementById("cipherThemeToggle");
+  if(btn){btn.addEventListener("click",function(){
+    var cur=document.documentElement.getAttribute("data-theme")||"dark";
+    var nxt=cur==="dark"?"light":"dark";
+    localStorage.setItem(k,nxt);
+    apply(nxt);
+  });}
+})();
+</script>
+  <script src="js/cipher_updater.js"></script>
+</body>
+</html>

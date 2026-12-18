@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="ar" dir="rtl" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <title>CIPHER Print Tools — أدوات المطبعة | CIPHER PRO</title>
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="title-row">
+        <div class="brand">
+          <img src="./assets/cipher_logo_dark.png" alt="CIPHER" class="cipher-plug-logo" />
+          <h1>أدوات المطبعة</h1>
+        </div>
+        <div class="brand-right-tools">
+          <span class="badge cipher-plug-badge">CIPHER Print Tools</span>
+          <button type="button" id="cipherThemeToggle" class="cipher-theme-btn" title="تبديل المظهر (داكن / فاتح)">☀</button>
+        </div>
+      </div>
+      <div class="selection-bar">
+        <span id="selection-status" class="sel-text">جاري الفحص...</span>
+        <button id="btn-refresh" class="btn-icon" title="تحديث حالة التحديد">↻ تحديث</button>
+      </div>
+      <div class="quick-size-bar">
+        <input id="q-w" type="number" step="0.1" min="0.1" placeholder="عرض" title="العرض بالسنتيمتر" />
+        <button id="q-link" type="button" class="btn-link-toggle active" aria-pressed="true" title="ربط تناسق الطول والعرض">
+          <svg class="icon-linked" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+          </svg>
+          <svg class="icon-unlinked" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+            <line x1="4" y1="4" x2="20" y2="20"/>
+          </svg>
+        </button>
+        <input id="q-h" type="number" step="0.1" min="0.1" placeholder="ارتفاع" title="الارتفاع بالسنتيمتر" />
+        <button id="btn-q-apply" type="button" class="btn-mini" title="تطبيق المقاس على التحديد">تطبيق</button>
+        <button id="btn-q-fix" type="button" class="btn-mini btn-fix" title="تنسيق الأبعاد واستعادة التناسق الأصلي">تنسيق</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="contour" role="tab">القص والخلفية</button>
+      <button class="tab-btn" data-tab="split" role="tab">تقسيم الأشكال</button>
+      <button class="tab-btn" data-tab="impose" role="tab">رصّ الستيكرات</button>
+    </nav>
+
+    <main class="tab-container">
+      <!-- Tab 1: Auto CutContour + Background Removal Only -->
+      <section id="tab-contour" class="tab-panel active">
+        <div class="mode-seg" role="group" aria-label="وضع العمل">
+          <button type="button" id="c-mode-contour" class="mode-seg-btn active" data-cmode="contour">✂️ رسم حدود القص</button>
+          <button type="button" id="c-mode-bgonly" class="mode-seg-btn" data-cmode="bg_only">✨ مسح الخلفية فقط</button>
+        </div>
+
+        <div class="ai-pill-bar">⚡ AI فائق السرعة: ISNet + BiRefNet (مع وضع دقة مزدوجة)</div>
+
+        <p id="c-mode-hint" class="hint">ارسم خط قص فيكتور سلس حول الستيكر مع عزل تلقائي بالذكاء الاصطناعي.</p>
+
+        <div id="c-offset-wrap" class="field-group">
+          <label for="c-offset">الإزاحة / الهامش الأبيض (مم)</label>
+          <div class="inline-control">
+            <input id="c-offset" type="number" value="2" step="0.5" min="-5" max="30" />
+            <div class="chips">
+              <button type="button" class="chip" data-target="c-offset" data-val="0">0</button>
+              <button type="button" class="chip" data-target="c-offset" data-val="1.5">1.5</button>
+              <button type="button" class="chip active" data-target="c-offset" data-val="2">2</button>
+              <button type="button" class="chip" data-target="c-offset" data-val="3">3</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="c-bg-mode">طريقة عزل الخلفية</label>
+          <select id="c-bg-mode">
+            <option value="ai" selected>ذكاء اصطناعي سريع ودقيق — ISNet + BiRefNet (موصى به)</option>
+            <option value="ai_hd">أقصى دقة مزدوجة للخلفيات الأصعب — BiRefNet-Massive + BRIA</option>
+            <option value="white">عزل فوري للخلفية السادة (لون واحد)</option>
+            <option value="none">بدون عزل (حدود الصورة كاملة)</option>
+          </select>
+        </div>
+
+        <div class="field-group hidden" id="c-tolerance-wrap">
+          <div class="slider-header">
+            <label for="c-tolerance">حساسية الخلفية السادة</label>
+            <span id="c-tolerance-val" class="val-pill">16</span>
+          </div>
+          <input id="c-tolerance" type="range" min="5" max="80" step="1" value="16" />
+        </div>
+
+        <div id="c-contour-quick-checks" class="checks-stack">
+          <label class="check-row" id="c-delete-bg-wrap">
+            <input id="c-delete-bg" type="checkbox" />
+            <span>حذف الخلفية من الصورة مع رسم الحدود</span>
+          </label>
+        </div>
+
+        <details id="c-adv-drawer" class="adv-drawer">
+          <summary>⚙ إعدادات متقدمة للحدود</summary>
+          <div class="adv-body">
+            <div class="two-col">
+              <div class="field-group">
+                <label for="c-color">لون خط القص</label>
+                <select id="c-color">
+                  <option value="black" selected>أسود (للقص والطباعة)</option>
+                  <option value="cutcontour">Spot CutContour</option>
+                  <option value="red">أحمر</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="c-weight">سماكة الخط (pt)</label>
+                <input id="c-weight" type="number" value="1" step="0.1" min="0.05" max="10" />
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="c-layer">اسم اللير (Layer)</label>
+              <input id="c-layer" type="text" value="CutContour" dir="ltr" />
+            </div>
+
+            <div class="field-group">
+              <div class="slider-header">
+                <label for="c-smoothness">نعومة الزوايا والمنحنيات</label>
+                <span id="c-smoothness-val" class="val-pill">3</span>
+              </div>
+              <input id="c-smoothness" type="range" min="0" max="10" step="1" value="3" />
+            </div>
+
+            <div class="field-group">
+              <label for="c-multi-mode">الأشكال داخل الستيكر</label>
+              <select id="c-multi-mode">
+                <option value="separate" selected>كل شكل بحدود مستقلة</option>
+                <option value="envelope">إحاطة الكل بغلاف موحّد</option>
+                <option value="unified">ربط الأجزاء القريبة بجسور</option>
+              </select>
+            </div>
+
+            <div class="checks-stack">
+              <label class="check-row">
+                <input id="c-fill-black" type="checkbox" />
+                <span>تعبئة الحدود أسود مصمت (Silhouette)</span>
+              </label>
+              <label class="check-row">
+                <input id="c-holes" type="checkbox" />
+                <span>رسم الحدود للفتحات الداخلية أيضاً</span>
+              </label>
+              <label class="check-row">
+                <input id="c-per-item" type="checkbox" checked />
+                <span>لكل ستيكر محدد حدوده المستقلة</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <button id="btn-run-contour" class="btn-primary">✂️ رسم حدود القص</button>
+      </section>
+
+      <!-- Tab 2: Smart Shape Splitter -->
+      <section id="tab-split" class="tab-panel">
+        <p class="hint">يفصل الأشكال المجمعة في صورة أو تصميم ويضع كل شكل في صفحة أو لير مستقل.</p>
+
+        <div class="field-group">
+          <label for="s-output-mode">طريقة التقسيم</label>
+          <select id="s-output-mode">
+            <option value="artboards_and_layers" selected>صفحة + لير لكل شكل (موصى به)</option>
+            <option value="layers_only">ليرات فقط (في نفس الصفحة)</option>
+            <option value="artboards_only">صفحات (Artboards) فقط</option>
+          </select>
+        </div>
+
+        <div class="two-col" id="s-page-settings">
+          <div class="field-group">
+            <label for="s-page-preset">مقاس كل صفحة</label>
+            <select id="s-page-preset">
+              <option value="A4" selected>A4 (21 × 29.7 سم)</option>
+              <option value="A5">A5 (14.8 × 21 سم)</option>
+              <option value="auto_fit">على مقاس الشكل + هامش</option>
+              <option value="custom">مقاس مخصص (سم)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="s-margin">الهامش (سم)</label>
+            <input id="s-margin" type="number" value="1" step="0.2" min="0" max="10" />
+          </div>
+        </div>
+
+        <div class="two-col hidden" id="s-custom-page-row">
+          <div class="field-group">
+            <label for="s-custom-w">العرض (سم)</label>
+            <input id="s-custom-w" type="number" value="21" step="0.5" min="1" />
+          </div>
+          <div class="field-group">
+            <label for="s-custom-h">الارتفاع (سم)</label>
+            <input id="s-custom-h" type="number" value="29.7" step="0.5" min="1" />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="s-bg-mode">عزل الخلفية (للصور)</label>
+          <select id="s-bg-mode">
+            <option value="ai" selected>ذكاء اصطناعي فائق — BiRefNet-Massive (موصى به)</option>
+            <option value="ai_hd">عزل مزدوج أقصى دقة — BiRefNet + BRIA</option>
+            <option value="white">عزل سريع للخلفية السادة (بيضاء / لون واحد)</option>
+            <option value="none">بدون إزالة خلفية (شفاف جاهز)</option>
+          </select>
+        </div>
+
+        <div class="field-group hidden" id="s-tolerance-wrap">
+          <div class="slider-header">
+            <label for="s-tolerance">حساسية عزل الخلفية السادة</label>
+            <span id="s-tolerance-val" class="val-pill">28</span>
+          </div>
+          <input id="s-tolerance" type="range" min="5" max="80" step="1" value="28" />
+        </div>
+
+        <details class="adv-drawer">
+          <summary>⚙ إعدادات متقدمة للتقسيم</summary>
+          <div class="adv-body">
+            <div class="field-group">
+              <label for="s-merge-gap">مسافة دمج الأجزاء المتقاربة (مم)</label>
+              <input id="s-merge-gap" type="number" value="2.5" step="0.5" min="0" max="20" />
+            </div>
+            <div class="checks-stack">
+              <label class="check-row" id="s-fit-page-wrap">
+                <input id="s-fit-page" type="checkbox" checked />
+                <span>ملاءمة الشكل لمقاس الصفحة تلقائياً</span>
+              </label>
+              <label class="check-row">
+                <input id="s-rtl" type="checkbox" checked />
+                <span>ترتيب الترقيم من اليمين لليسار (RTL)</span>
+              </label>
+              <label class="check-row">
+                <input id="s-hide-orig" type="checkbox" checked />
+                <span>إخفاء التصميم الأصلي بعد التقسيم</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <button id="btn-run-split" class="btn-primary">تقسيم الأشكال تلقائياً</button>
+      </section>
+
+      <!-- Tab 3: Imposition + Manual Guillotine Crop Marks -->
+      <section id="tab-impose" class="tab-panel">
+        <p class="hint">يرصّ الكروت والستيكرات بالورقة ويرسم خطوط القص أو قالب المكينة تلقائياً.</p>
+
+        <div class="field-group">
+          <label for="i-sheet-preset">مقاس الورقة</label>
+          <select id="i-sheet-preset">
+            <option value="A4_P" selected>A4 عمودي (21 × 29.7 سم)</option>
+            <option value="A4_L">A4 أفقي (29.7 × 21 سم)</option>
+            <option value="SHEET_P">SHEET عمودي (33 × 48.3 سم)</option>
+            <option value="SHEET_L">SHEET أفقي (48.3 × 33 سم)</option>
+            <option value="A3_P">A3 عمودي (29.7 × 42 سم)</option>
+            <option value="A3_L">A3 أفقي (42 × 29.7 سم)</option>
+            <option value="SRA3_P">SRA3 (32 × 45 سم)</option>
+            <option value="SRA3_L">SRA3 أفقي (45 × 32 سم)</option>
+            <option value="current">نفس مقاس الصفحة الحالية</option>
+            <option value="custom">مقاس مخصص (سم)</option>
+          </select>
+        </div>
+
+        <div class="two-col hidden" id="i-custom-sheet-row">
+          <div class="field-group">
+            <label for="i-sheet-w">عرض الورقة (سم)</label>
+            <input id="i-sheet-w" type="number" value="21" step="0.5" min="2" />
+          </div>
+          <div class="field-group">
+            <label for="i-sheet-h">ارتفاع الورقة (سم)</label>
+            <input id="i-sheet-h" type="number" value="29.7" step="0.5" min="2" />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="i-grid-mode">نظام الرصّ</label>
+          <select id="i-grid-mode">
+            <option value="auto_max" selected>أقصى عدد يسع الورقة تلقائياً (تكرار تصميم واحد)</option>
+            <option value="pack_multi">رصّ عدة ستيكرات محددة معاً</option>
+            <option value="custom_grid">تحديد عدد الأعمدة × الصفوف</option>
+            <option value="fixed_count">عدد نسخ محدد (على عدة ورقات)</option>
+          </select>
+        </div>
+
+        <div class="hidden" id="i-multi-pack-row">
+          <div class="checks-stack">
+            <label class="check-row">
+              <input id="i-auto-fit-per-page" type="checkbox" />
+              <span>تحديد عدد الستيكرات في كل صفحة (ضبط تلقائي)</span>
+            </label>
+          </div>
+          <div class="field-group hidden" id="i-per-page-wrap">
+            <label for="i-per-page-count">عدد الستيكرات في كل صفحة</label>
+            <div class="inline-control">
+              <input id="i-per-page-count" type="number" value="4" step="1" min="1" max="100" />
+              <div class="chips small-chips">
+                <button type="button" class="chip" data-target="i-per-page-count" data-val="2">2</button>
+                <button type="button" class="chip active" data-target="i-per-page-count" data-val="4">4</button>
+                <button type="button" class="chip" data-target="i-per-page-count" data-val="6">6</button>
+                <button type="button" class="chip" data-target="i-per-page-count" data-val="8">8</button>
+                <button type="button" class="chip" data-target="i-per-page-count" data-val="9">9</button>
+                <button type="button" class="chip" data-target="i-per-page-count" data-val="12">12</button>
+              </div>
+            </div>
+          </div>
+          <div class="field-group" id="i-multi-fill-mode-wrap">
+            <label for="i-multi-fill-mode">طريقة التوزيع</label>
+            <select id="i-multi-fill-mode">
+              <option value="copies_each" selected>عدد نسخ لكل ستيكر</option>
+              <option value="fill_sheet">ملء الورقة تلقائياً بالتساوي</option>
+            </select>
+          </div>
+          <div class="field-group" id="i-copies-each-wrap">
+            <label for="i-copies-each">عدد النسخ من كل ستيكر</label>
+            <div class="inline-control">
+              <input id="i-copies-each" type="number" value="1" step="1" min="1" max="500" />
+              <div class="chips small-chips">
+                <button type="button" class="chip active" data-target="i-copies-each" data-val="1">1</button>
+                <button type="button" class="chip" data-target="i-copies-each" data-val="2">2</button>
+                <button type="button" class="chip" data-target="i-copies-each" data-val="3">3</button>
+                <button type="button" class="chip" data-target="i-copies-each" data-val="5">5</button>
+              </div>
+            </div>
+          </div>
+          <div class="checks-stack">
+            <label class="check-row">
+              <input id="i-cluster-overlap" type="checkbox" checked />
+              <span>تجميع التصميم + حد القص كستيكر واحد</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="two-col hidden" id="i-custom-grid-row">
+          <div class="field-group">
+            <label for="i-cols">عدد الأعمدة</label>
+            <input id="i-cols" type="number" value="2" step="1" min="1" max="50" />
+          </div>
+          <div class="field-group">
+            <label for="i-rows">عدد الصفوف</label>
+            <input id="i-rows" type="number" value="3" step="1" min="1" max="50" />
+          </div>
+        </div>
+
+        <div class="field-group hidden" id="i-fixed-count-row">
+          <label for="i-fixed-count">إجمالي عدد النسخ المطلوبة</label>
+          <input id="i-fixed-count" type="number" value="12" step="1" min="1" max="1000" />
+        </div>
+
+        <div class="two-col">
+          <div class="field-group">
+            <label for="i-gap">المسافة بين القطع (مم)</label>
+            <input id="i-gap" type="number" value="0" step="0.5" min="0" max="30" />
+            <div class="chips small-chips">
+              <button type="button" class="chip active" data-target="i-gap" data-val="0">0</button>
+              <button type="button" class="chip" data-target="i-gap" data-val="2">2</button>
+              <button type="button" class="chip" data-target="i-gap" data-val="3">3</button>
+              <button type="button" class="chip" data-target="i-gap" data-val="5">5</button>
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="i-margin">هامش الورقة (مم)</label>
+            <input id="i-margin" type="number" value="5" step="1" min="0" max="50" />
+            <div class="chips small-chips">
+              <button type="button" class="chip" data-target="i-margin" data-val="0">0</button>
+              <button type="button" class="chip active" data-target="i-margin" data-val="5">5</button>
+              <button type="button" class="chip" data-target="i-margin" data-val="10">10</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="checks-stack">
+          <label class="check-row">
+            <input id="i-enable-crops" type="checkbox" checked />
+            <span>إضافة علامات / قالب القص</span>
+          </label>
+        </div>
+
+        <div id="i-crop-options-box">
+          <div class="field-group">
+            <label for="i-crop-style">نوع علامات القص</label>
+            <select id="i-crop-style">
+              <option value="guillotine" selected>خطوط قص يدوي خارجية</option>
+              <option value="per_item">علامات قص حول كل قطعة</option>
+              <option value="plotter_reg">قالب قص المكينة تلقائي (A4 / SHEET)</option>
+            </select>
+          </div>
+        </div>
+
+        <details class="adv-drawer">
+          <summary>⚙ إعدادات متقدمة للرصّ والعلامات</summary>
+          <div class="adv-body">
+            <div class="field-group" id="i-size-mode-wrap">
+              <label for="i-size-mode">مقاس القطعة / الستيكرات</label>
+              <select id="i-size-mode">
+                <option value="current" selected>نفس المقاس الحالي</option>
+                <option value="custom">تحديد مقاس مخصص (سم)</option>
+              </select>
+            </div>
+
+            <div class="hidden" id="i-custom-item-row">
+              <div class="dim-link-row">
+                <div class="field-group">
+                  <label for="i-item-w">العرض (سم)</label>
+                  <input id="i-item-w" type="number" value="5" step="0.1" min="0.5" />
+                </div>
+                <button id="i-link-aspect" type="button" class="btn-link-toggle active" aria-pressed="true" title="ربط تناسق الطول والعرض">
+                  <svg class="icon-linked" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+                  </svg>
+                  <svg class="icon-unlinked" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+                    <line x1="4" y1="4" x2="20" y2="20"/>
+                  </svg>
+                </button>
+                <div class="field-group">
+                  <label for="i-item-h">الارتفاع (سم)</label>
+                  <input id="i-item-h" type="number" value="5" step="0.1" min="0.5" />
+                </div>
+              </div>
+            </div>
+
+            <div class="three-col" id="i-mark-options-row">
+              <div class="field-group">
+                <label for="i-mark-len">طول الخط (مم)</label>
+                <input id="i-mark-len" type="number" value="5" step="0.5" min="1" max="20" />
+              </div>
+              <div class="field-group">
+                <label for="i-mark-off">البُعد (مم)</label>
+                <input id="i-mark-off" type="number" value="2" step="0.5" min="0" max="15" />
+              </div>
+              <div class="field-group">
+                <label for="i-mark-weight">السماكة (pt)</label>
+                <input id="i-mark-weight" type="number" value="0.5" step="0.1" min="0.1" max="3" />
+              </div>
+            </div>
+
+            <div class="checks-stack">
+              <label class="check-row">
+                <input id="i-auto-rotate" type="checkbox" checked />
+                <span>تدوير تلقائي 90° لزيادة العدد بالورقة</span>
+              </label>
+              <label class="check-row">
+                <input id="i-new-artboard" type="checkbox" checked />
+                <span>إنشاء صفحة طباعة جديدة (الحفاظ على الأصل)</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <div class="preview-card">
+          <div class="preview-header">
+            <span>معاينة الترتيب وعلامات القص</span>
+            <span id="impose-preview-summary" class="preview-meta">2 × 3</span>
+          </div>
+          <div class="preview-stage">
+            <svg id="impose-preview-svg" viewBox="0 0 220 170" xmlns="http://www.w3.org/2000/svg"></svg>
+          </div>
+        </div>
+
+        <button id="btn-run-impose" class="btn-primary">رصّ التصميم + رسم علامات القص</button>
+      </section>
+    </main>
+
+    <footer id="status-bar" class="status-bar status-idle">جاهز للعمل</footer>
+  </div>
+
+  <script src="./js/panel.js"></script>
+<script>
+(function(){
+  var k="cipher_plugin_theme";
+  function apply(m){
+    m=(m==="light")?"light":"dark";
+    document.documentElement.setAttribute("data-theme",m);
+    var b=document.getElementById("cipherThemeToggle");
+    if(b){b.textContent=m==="dark"?"☀":"☾";}
+  }
+  apply(localStorage.getItem(k)||"dark");
+  var btn=document.getElementById("cipherThemeToggle");
+  if(btn){btn.addEventListener("click",function(){
+    var cur=document.documentElement.getAttribute("data-theme")||"dark";
+    var nxt=cur==="dark"?"light":"dark";
+    localStorage.setItem(k,nxt);
+    apply(nxt);
+  });}
+})();
+</script>
+  <script src="js/cipher_updater.js"></script>
+</body>
+</html>

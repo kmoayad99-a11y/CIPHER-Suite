@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="ar" dir="rtl" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CIPHER PDF Studio — قارئ ومونتاج الـ PDF الاحترافي | CIPHER PRO</title>
+  <link rel="icon" type="image/png" href="/assets/app_icon.png" />
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <div class="studio-root" id="studio-root">
+    <!-- Top Desktop Menu Bar (Acrobat-style RTL) -->
+    <nav class="menubar" id="studio-menubar" aria-label="القائمة الرئيسية">
+      <div class="tb-brand">
+        <img src="/assets/cipher_logo_dark.png" alt="CIPHER" class="brand-logo brand-logo-dark" />
+        <img src="/assets/cipher_logo_light.png" alt="CIPHER" class="brand-logo brand-logo-light" />
+        <span class="brand-name">CIPHER PDF Studio</span>
+        <span class="cipher-badge">CIPHER PRO</span>
+      </div>
+
+      <div class="menu-group">
+        <button type="button" class="menu-trigger" data-menu="file">ملف ▾</button>
+        <div class="menu-dropdown hidden" id="menu-file">
+          <button type="button" class="menu-item" data-action="open"><span>📂 فتح ملف PDF...</span><span class="menu-kbd">Ctrl+O</span></button>
+          <button type="button" class="menu-item" data-action="save"><span>💾 حفظ التعديلات</span><span class="menu-kbd">Ctrl+S</span></button>
+          <button type="button" class="menu-item" data-action="save-as"><span>حفظ باسم...</span><span class="menu-kbd">Ctrl+Shift+S</span></button>
+          <div class="menu-sep"></div>
+          <button type="button" class="menu-item" data-tool="compress"><span>🗜 ضغط وتقليل حجم الـ PDF...</span></button>
+          <button type="button" class="menu-item" data-action="print"><span>🖨 طباعة (Acrobat)...</span><span class="menu-kbd">Ctrl+P</span></button>
+          <button type="button" class="menu-item" data-tool="sheets_mgr"><span>📏 إدارة مقاسات الشيتات المخصصة...</span></button>
+          <div class="menu-sep"></div>
+          <button type="button" class="menu-item" data-action="set-default-pdf"><span>⭐ تعيين كتطبيق افتراضي لملفات PDF...</span></button>
+          <div class="menu-sep"></div>
+          <button type="button" class="menu-item" data-action="close-doc"><span>إغلاق التبويب الحالي</span><span class="menu-kbd">Ctrl+W</span></button>
+        </div>
+      </div>
+
+      <div class="menu-group">
+        <button type="button" class="menu-trigger" data-menu="edit">تحرير ▾</button>
+        <div class="menu-dropdown hidden" id="menu-edit">
+          <button type="button" class="menu-item" data-action="undo"><span>↶ تراجع</span><span class="menu-kbd">Ctrl+Z</span></button>
+          <button type="button" class="menu-item" data-action="redo"><span>↷ إعادة</span><span class="menu-kbd">Ctrl+Y</span></button>
+          <div class="menu-sep"></div>
+          <button type="button" class="menu-item" data-action="copy-page"><span>📋 نسخ الصفحة الحالية</span><span class="menu-kbd">Ctrl+C</span></button>
+          <button type="button" class="menu-item" data-action="paste-page"><span>📥 لصق الصفحة بعدها</span><span class="menu-kbd">Ctrl+V</span></button>
+          <button type="button" class="menu-item" data-action="dup-page"><span>📑 تكرار الصفحة الحالية</span><span class="menu-kbd">Ctrl+D</span></button>
+          <div class="menu-sep"></div>
+          <button type="button" class="menu-item" data-action="search"><span>🔍 البحث داخل الملف...</span><span class="menu-kbd">Ctrl+F</span></button>
+        </div>
+      </div>
+
+      <div class="menu-group">
+        <button type="button" class="menu-trigger" data-menu="pages">الصفحات ▾</button>
+        <div class="menu-dropdown hidden" id="menu-pages">
+          <button type="button" class="menu-item" data-tool="insert_pages"><span>➕ 5. إدراج صفحات (فارغة / من ملف)</span></button>
+          <button type="button" class="menu-item" data-tool="page_tools"><span>⚙ 7. أدوات الصفحات (تكرار • نقل • حذف • تدوير)</span></button>
+          <div class="menu-sep"></div>
+          <button type="button" class="menu-item" data-tool="merge_split"><span>🔗 8. دمج وفصل ملفات PDF</span></button>
+        </div>
+      </div>
+
+      <div class="menu-group">
+        <button type="button" class="menu-trigger" data-menu="view">عرض ▾</button>
+        <div class="menu-dropdown hidden" id="menu-view">
+          <button type="button" class="menu-item" data-view="single"><span>عرض صفحة واحدة</span></button>
+          <button type="button" class="menu-item" data-view="scroll"><span>تمرير مستمر</span></button>
+          <button type="button" class="menu-item" data-view="facing"><span>صفحتان متقابلتان</span></button>
+          <div class="menu-sep"></div>
+          <button type="button" class="menu-item" data-action="zoom-in"><span>🔍 تكبير العرض</span><span class="menu-kbd">Ctrl++</span></button>
+          <button type="button" class="menu-item" data-action="zoom-out"><span>🔎 تصغير العرض</span><span class="menu-kbd">Ctrl+-</span></button>
+          <button type="button" class="menu-item" data-action="zoom-reset"><span>الحجم الأصلي 100%</span><span class="menu-kbd">Ctrl+0</span></button>
+          <div class="menu-sep"></div>
+          <button type="button" class="menu-item" data-action="toggle-boxes"><span>📐 إظهار / إخفاء حدود القص والبليد</span></button>
+          <button type="button" class="menu-item" data-action="toggle-thumbs"><span>🗂 إظهار / إخفاء المصغرات الجانبية</span></button>
+          <button type="button" class="menu-item" data-action="toggle-unit"><span>📏 تبديل الوحدة (سم / مم)</span></button>
+          <button type="button" class="menu-item" data-action="toggle-theme"><span>🌓 تبديل المظهر (داكن / فاتح)</span></button>
+        </div>
+      </div>
+
+      <div class="tb-spacer"></div>
+      <span class="menu-hint">CIPHER PRO · قارئ ومونتاج المطبعة</span>
+    </nav>
+
+    <!-- Slim Action & Imposition Toolbar -->
+    <header class="topbar">
+      <div class="tb-group tb-tools-strip">
+        <div class="search-box">
+          <input id="inp-search" type="text" placeholder="بحث داخل PDF..." />
+          <button id="btn-search-go" class="tb-icon-btn" title="بحث (Ctrl+F)">🔍</button>
+        </div>
+        <span class="tb-sep"></span>
+        <button id="btn-resize-quick" class="tb-btn tb-tool-btn" data-tool="resize_place" title="تعديل مقاس التصميم وتحديد مقاس الصفحة مع علامات القص">📐 المقاس</button>
+        <button id="btn-booklet-quick" class="tb-btn tb-tool-btn" data-tool="booklet" title="إنشاء كتيّب (Booklet) وتكراره بالشيت">📖 كتيّب</button>
+        <button id="btn-step-repeat-quick" class="tb-btn tb-tool-btn" data-tool="step_repeat" title="التكرار على الشيت (Step &amp; Repeat)">⊞ تكرار شيت</button>
+        <button id="btn-nup-quick" class="tb-btn tb-tool-btn" data-tool="n_up" title="توزيع صفحات في الشيت (Make N-Up)">▦ توزيع N-Up</button>
+        <button id="btn-slides-quick" class="tb-btn tb-tool-btn" data-tool="slides" title="تجهيز السلايدات 2 / 4 / 6 في ورقة">📊 السلايدات</button>
+        <button id="btn-trim-quick" class="tb-btn tb-tool-btn" data-tool="trim_shift" title="قص وإزاحة والزحف (Trim &amp; Shift)">✂ قص وإزاحة</button>
+        <button id="btn-bleed-quick" class="tb-btn tb-tool-btn" data-tool="bleed" title="تعريف وإزالة البليد (Bleed)">🟥 البليد</button>
+        <button id="btn-compress-quick" class="tb-btn tb-tool-btn" data-tool="compress" title="ضغط ريزلوشن وتقليل حجم الـ PDF مع الحفاظ على جودة الفيكتور والنصوص">🗜 ضغط PDF</button>
+        <button id="btn-sheets-mgr" class="tb-btn tb-tool-btn" title="إدارة مقاسات الشيتات المخصصة">📏 الشيتات</button>
+      </div>
+
+      <div class="tb-spacer"></div>
+
+      <div class="tb-group">
+        <button id="btn-toggle-thumbs" class="tb-btn active" title="إظهار / إخفاء شريط المصغرات">🗂 المصغرات</button>
+        <button id="btn-unit-toggle" class="tb-btn unit-pill" title="تبديل الوحدة (سم / مم)">الوحدة: سم</button>
+        <button id="btn-theme-toggle" class="tb-icon-btn" title="تبديل المظهر (داكن / فاتح)">☀️</button>
+      </div>
+    </header>
+
+    <!-- Multi-Document Tab Bar -->
+    <div class="tabbar" id="doc-tabbar">
+      <div class="tabs-scroll" id="doc-tabs-list"></div>
+      <button id="btn-tab-add" class="tab-add-btn" title="فتح ملف جديد بتبويب">+</button>
+    </div>
+
+    <!-- Main Studio Workspace (Slim Acrobat-Style Right Rail + Center Stage + Collapsible Left Thumbnails) -->
+    <div class="workspace" id="workspace-grid">
+      <!-- Right Vertical Action Rail -->
+      <aside class="right-rail" id="dock-right" aria-label="شريط الأدوات السريعة">
+        <div class="rail-stack rail-top">
+          <button id="btn-open" class="rail-btn rail-btn-accent" title="فتح ملف PDF (Ctrl+O)" aria-label="فتح ملف PDF">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+              <path d="M12 11v5" />
+              <path d="m9.5 13.5 2.5-2.5 2.5 2.5" />
+            </svg>
+          </button>
+
+          <div class="rail-sep" aria-hidden="true"></div>
+
+          <button id="btn-save" class="rail-btn" title="حفظ (Ctrl+S)" aria-label="حفظ" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+              <path d="M17 21v-7H7v7" />
+              <path d="M7 3v5h8" />
+            </svg>
+          </button>
+
+          <button id="btn-save-as" class="rail-btn" title="حفظ باسم (Ctrl+Shift+S)" aria-label="حفظ باسم" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="8" y="4" width="11" height="14" rx="2" />
+              <path d="M5 8v10a2 2 0 0 0 2 2h9" />
+              <path d="M11.5 9.5h4" />
+              <path d="M11.5 12.5h4" />
+            </svg>
+          </button>
+
+          <button id="btn-print" class="rail-btn" title="طباعة احترافية (Ctrl+P)" aria-label="طباعة احترافية" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7 8V4h10v4" />
+              <rect x="4" y="8" width="16" height="8" rx="2" />
+              <path d="M7 14h10v6H7z" />
+              <circle cx="17" cy="11.2" r="0.8" fill="currentColor" stroke="none" />
+            </svg>
+          </button>
+
+          <div class="rail-sep" aria-hidden="true"></div>
+
+          <button id="btn-undo" class="rail-btn" title="تراجع (Ctrl+Z)" aria-label="تراجع" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 14 4 9l5-5" />
+              <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+            </svg>
+          </button>
+
+          <button id="btn-redo" class="rail-btn" title="إعادة (Ctrl+Y)" aria-label="إعادة" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m15 14 5-5-5-5" />
+              <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+            </svg>
+          </button>
+
+          <button id="btn-toggle-boxes" class="rail-btn" title="إظهار / إخفاء حدود القص والبليد" aria-label="إظهار حدود القص والبليد" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3 3 8l9 5 9-5-9-5z" />
+              <path d="m3 13 9 5 9-5" />
+              <path d="m3 17.5 9 4.5 9-4.5" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="rail-spacer" aria-hidden="true"></div>
+
+        <div class="rail-stack rail-bottom">
+          <input id="inp-page-num" class="rail-page-input" type="number" min="1" value="1" title="رقم الصفحة الحالية" aria-label="رقم الصفحة الحالية" disabled />
+          <span id="lbl-page-total" class="rail-page-total" title="إجمالي الصفحات">0</span>
+
+          <button id="btn-prev-page" class="rail-btn rail-btn-compact" title="الصفحة السابقة" aria-label="الصفحة السابقة" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 15 6-6 6 6" />
+            </svg>
+          </button>
+
+          <button id="btn-next-page" class="rail-btn rail-btn-compact" title="الصفحة التالية" aria-label="الصفحة التالية" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </button>
+
+          <div class="rail-sep" aria-hidden="true"></div>
+
+          <div class="rail-select-wrap" title="وضع العرض (صفحة واحدة / تمرير مستمر / متقابلتان)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="4" width="16" height="16" rx="2" />
+              <path d="M4 12h16" />
+              <path d="M12 12v8" />
+            </svg>
+            <span class="rail-corner-caret" aria-hidden="true"></span>
+            <select id="sel-view-mode" class="rail-hidden-select" title="وضع العرض" aria-label="وضع العرض">
+              <option value="single" selected>صفحة واحدة</option>
+              <option value="scroll">تمرير مستمر</option>
+              <option value="facing">متقابلتان</option>
+            </select>
+          </div>
+
+          <button id="btn-zoom-reset" class="rail-btn" title="الحجم الفعلي 100% (Ctrl+0)" aria-label="الحجم الفعلي 100%">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 3h9l4 4v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z" />
+              <text x="12" y="15.2" text-anchor="middle" fill="currentColor" stroke="none" font-size="7.4" font-weight="700" font-family="Segoe UI, sans-serif">1:1</text>
+            </svg>
+          </button>
+          <span id="lbl-zoom" class="rail-zoom-pct" title="إعادة التكبير إلى 100%">100%</span>
+
+          <button id="btn-zoom-in" class="rail-btn" title="تكبير (Ctrl++)" aria-label="تكبير">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="6.5" />
+              <path d="m20 20-4.2-4.2" />
+              <path d="M11 8.5v5" />
+              <path d="M8.5 11h5" />
+            </svg>
+          </button>
+
+          <button id="btn-zoom-out" class="rail-btn" title="تصغير (Ctrl+-)" aria-label="تصغير">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="6.5" />
+              <path d="m20 20-4.2-4.2" />
+              <path d="M8.5 11h5" />
+            </svg>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Center PDF Viewport -->
+      <main class="viewport-wrap" id="viewport-wrap">
+        <div class="search-banner hidden" id="search-banner">
+          <span id="search-summary">نتائج البحث</span>
+          <div id="search-pills" class="search-pills"></div>
+          <button id="btn-search-close" class="tb-icon-btn">×</button>
+        </div>
+
+        <div class="welcome-screen" id="welcome-screen">
+          <div class="welcome-card">
+            <img src="/assets/app_icon.png" alt="PrintShop PDF Studio" class="welcome-ico" />
+            <h2>مرحباً بك في استوديو قارئ ومونتاج الـ PDF</h2>
+            <p>اسحب أي ملف PDF أو صورة وأفلتها هنا لفتحها فوراً، أو أرمِ الصور داخل ملف مفتوح لإضافتها كصفحات جديدة.</p>
+            <div class="welcome-actions">
+              <button id="btn-welcome-open" class="btn-solid-lg">📂 اختيار ملف PDF أو صورة</button>
+              <button id="btn-welcome-merge" class="btn-ghost-lg">🔗 دمج عدة ملفات PDF</button>
+            </div>
+            <div id="recent-files-wrap" class="recent-wrap hidden">
+              <div class="recent-title">الملفات المفتوحة مؤخراً</div>
+              <div id="recent-files-list" class="recent-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="pdf-stage hidden" id="pdf-stage"></div>
+
+        <div class="drop-overlay hidden" id="drop-overlay">
+          <div class="drop-box" id="drop-box-label">أفلت ملفات PDF أو صور هنا لفتحها فوراً</div>
+        </div>
+      </main>
+
+      <!-- Left Dock: Collapsible Page Thumbnails & Reorder/Copy -->
+      <aside class="dock-left" id="dock-left">
+        <div class="dock-header">
+          <span>مصغرات الصفحات</span>
+          <small class="hint-mini">اسحب للترتيب • Ctrl للنسخ • Del للحذف</small>
+        </div>
+        <div class="thumbs-list" id="thumbs-list"></div>
+      </aside>
+    </div>
+
+    <!-- Bottom Status Strip + Live Compact Preflight -->
+    <footer class="statusbar">
+      <div class="sb-left">
+        <span id="status-msg">جاهز — افتح ملف PDF أو استخدم القوائم العلوية للمونتاج</span>
+      </div>
+      <div class="pf-strip" id="preflight-card" title="فحص ما قبل الطباعة (Preflight)">
+        <span>المقاس: <strong id="pf-size">—</strong></span>
+        <span class="pf-dot">•</span>
+        <span>البليد: <strong id="pf-bleed">—</strong></span>
+        <span class="pf-dot">•</span>
+        <span>الألوان: <strong id="pf-colors">—</strong></span>
+        <span class="pf-dot">•</span>
+        <span>الدوران: <strong id="pf-rot">—</strong></span>
+      </div>
+      <span class="sb-right" id="status-meta">PrintShop PDF Studio</span>
+    </footer>
+  </div>
+
+  <!-- Visually Hidden Native File Pickers (never display:none so Edge/Chromium .click() always fires) -->
+  <input id="file-open-input" type="file" accept=".pdf,application/pdf,image/png,image/jpeg,image/webp,image/bmp,image/tiff,image/gif,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif" multiple class="sr-file-input" />
+  <input id="file-temp-input" type="file" accept=".pdf,application/pdf" class="sr-file-input" />
+
+  <!-- Thumbnail Right-Click Context Menu & Drag Ghost -->
+  <div id="thumb-context-menu" class="context-menu hidden" role="menu"></div>
+  <div id="thumb-drag-ghost" class="thumb-drag-ghost hidden"></div>
+
+  <!-- Non-blocking Toast Banner -->
+  <div id="toast-banner" class="toast-banner hidden" role="status" aria-live="polite"></div>
+
+  <!-- Wizard / Print / Dialog Overlay -->
+  <div class="modal-backdrop hidden" id="modal-backdrop">
+    <div class="modal-shell" id="modal-shell">
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <span class="modal-ico" id="modal-ico">📄</span>
+          <h3 id="modal-title">أداة</h3>
+        </div>
+        <button id="btn-modal-close" class="modal-close" title="إغلاق">×</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-foot" id="modal-foot"></div>
+    </div>
+  </div>
+
+  <script src="/js/previews.js"></script>
+  <script src="/js/wizards.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>
