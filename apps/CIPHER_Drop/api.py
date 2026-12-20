@@ -482,6 +482,7 @@ class CipherDropAPI:
 
     def _run_conversion_worker(self, work_items: list[dict[str, Any]], target_id: str) -> None:
         new_results: list[dict[str, Any]] = []
+        converted_ids: set[str] = set()
         errors: list[str] = []
         total = len(work_items)
         tgt = (target_id or "").lower().lstrip(".")
@@ -500,6 +501,7 @@ class CipherDropAPI:
                 res = compress_to_zip([it["path"] for it in work_items], out_zip)
                 dt_s = round(time.perf_counter() - t0, 2)
                 new_results.append(self._make_result_card(res, "zip", "أرشيف مضغوط", dt_s))
+                converted_ids.update(it["id"] for it in work_items)
             else:
                 # Filter mixed-batch items cleanly for format-specific quick actions & already-matching files
                 filtered_items: list[dict[str, Any]] = []
@@ -535,6 +537,7 @@ class CipherDropAPI:
                             continue
                         dt_s = round(time.perf_counter() - t0, 2)
                         new_results.append(self._make_result_card(res, tgt, it["name"], dt_s))
+                        converted_ids.add(it["id"])
                     except Exception as exc:
                         errors.append(f"{it['name']}: {exc}")
                 if not filtered_items and skipped_count > 0:
@@ -543,8 +546,9 @@ class CipherDropAPI:
             errors.append(str(exc))
         finally:
             with self._lock:
-                # Prepend newest results at top (keep last 20)
-                self._results = (new_results + self._results)[:20]
+                if converted_ids:
+                    self._items = [it for it in self._items if it["id"] not in converted_ids]
+                self._results = []
                 self._busy = False
                 state = self._build_state_locked()
 

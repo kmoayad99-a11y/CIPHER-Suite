@@ -61,17 +61,15 @@ function renderState(state) {
   }
 
   const items = state.items || [];
-  const results = state.results || [];
   const targets = state.targets || [];
   const quick = state.quick_actions || [];
   const busy = Boolean(state.busy);
 
   const hasFiles = items.length > 0;
-  $("drop-zone").classList.toggle("compact", hasFiles || results.length > 0);
+  $("drop-zone").classList.toggle("compact", hasFiles);
   $("files-section").classList.toggle("hidden", !hasFiles);
   $("targets-section").classList.toggle("hidden", !hasFiles);
-  $("results-section").classList.toggle("hidden", results.length === 0);
-  $("guide-section").classList.toggle("hidden", hasFiles || results.length > 0);
+  $("guide-section").classList.toggle("hidden", hasFiles);
   $("progress-box").classList.toggle("hidden", !busy);
 
   // Active shelf files
@@ -149,67 +147,6 @@ function renderState(state) {
   $("sibling-bar").classList.toggle("hidden", !(hasPrint || hasPdf));
   $("btn-send-print").classList.toggle("hidden", !hasPrint);
   $("btn-send-pdf").classList.toggle("hidden", !hasPdf);
-
-  // Converted Results Shelf
-  const resList = $("results-list");
-  resList.innerHTML = results
-    .map(
-      (r) => `
-      <div class="result-card">
-        <div class="result-top">
-          <span class="fmt-badge fmt-${escapeHtml(r.format)}">${escapeHtml(r.format_tag)}</span>
-          <div class="result-info">
-            <div class="result-name" title="${escapeHtml(r.path)}">${escapeHtml(r.name)}</div>
-            <div class="result-summary">${escapeHtml(r.summary)} • ${escapeHtml(r.elapsed_s)}ث</div>
-          </div>
-        </div>
-        <div class="result-actions">
-          <button class="res-btn primary" data-copy="${escapeHtml(r.path)}" title="نسخ الملف للصقه مباشرة بـ Ctrl+V في واتساب أو أي برنامج">📋 نسخ (Ctrl+V)</button>
-          <button class="res-btn" data-open="${escapeHtml(r.path)}" title="فتح الملف الآن">▶ فتح</button>
-          <button class="res-btn" data-reveal="${escapeHtml(r.path)}" title="إظهار الملف في المجلد">📂 المجلد</button>
-          <button class="res-btn" data-reconvert="${escapeHtml(r.path)}" title="إرجاع الناتج للرفّ لتحويله لصيغة أخرى">🔄 تحويل</button>
-        </div>
-      </div>`
-    )
-    .join("");
-
-  resList.querySelectorAll("[data-copy]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const cardRes = (appState?.results || []).find((x) => x.path === btn.dataset.copy);
-      const pathsToCopy = (cardRes && cardRes.output_paths && cardRes.output_paths.length)
-        ? cardRes.output_paths
-        : [btn.dataset.copy];
-      const r = await window.pywebview.api.copy_files(pathsToCopy);
-      if (r && r.ok) {
-        const orig = btn.textContent;
-        btn.textContent = "✓ تم النسخ!";
-        showToast(
-          pathsToCopy.length > 1
-            ? `تم نسخ ${pathsToCopy.length} ملفات — الصقها مباشرة بـ Ctrl+V!`
-            : "تم نسخ الملف — الصقه مباشرة بـ Ctrl+V في أي تطبيق!"
-        );
-        setTimeout(() => (btn.textContent = orig), 1600);
-      } else {
-        showToast((r && r.error) || "تعذر نسخ الملف", true);
-      }
-    });
-  });
-
-  resList.querySelectorAll("[data-open]").forEach((btn) => {
-    btn.addEventListener("click", () => window.pywebview.api.open_file(btn.dataset.open));
-  });
-
-  resList.querySelectorAll("[data-reveal]").forEach((btn) => {
-    btn.addEventListener("click", () => window.pywebview.api.reveal_file(btn.dataset.reveal));
-  });
-
-  resList.querySelectorAll("[data-reconvert]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const next = await window.pywebview.api.load_result_to_shelf(btn.dataset.reconvert);
-      renderState(next);
-      showToast("تم تحميل الملف على الرفّ — اختر الصيغة الجديدة");
-    });
-  });
 }
 
 async function startConversion(targetId) {
@@ -346,11 +283,6 @@ function setupControls() {
 
   $("btn-clear-shelf").addEventListener("click", async () => {
     const next = await window.pywebview.api.clear_shelf();
-    renderState(next);
-  });
-
-  $("btn-clear-results").addEventListener("click", async () => {
-    const next = await window.pywebview.api.clear_results();
     renderState(next);
   });
 
