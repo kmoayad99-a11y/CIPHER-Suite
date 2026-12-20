@@ -678,6 +678,39 @@ class TestServerApi(unittest.TestCase):
 
         self.req_json("DELETE", f"/api/docs/{did}")
 
+    def test_windows_explorer_pdf_thumbnail_handler(self):
+        if os.name != "nt":
+            return
+        from engine import win_assoc
+
+        r1 = win_assoc.register_pdf_thumbnail_handler(notify=False)
+        self.assertTrue(r1.get("ok"), f"Thumbnail registration failed: {r1}")
+        self.assertTrue(os.path.isfile(r1["dll_path"]))
+        r2 = win_assoc.ensure_pdf_thumbnail_handler()
+        self.assertTrue(r2.get("ok") and not r2.get("changed"))
+
+        # Verify Windows Shell IShellItemImageFactory invokes our COM handler cleanly
+        import subprocess
+        with tempfile.TemporaryDirectory(prefix="ps_thumb_chk_") as td:
+            pdf_p = os.path.join(td, "thumb_sample.pdf")
+            with open(pdf_p, "wb") as fh:
+                fh.write(make_sample_pdf([(595.0, 842.0)], labels=["EXPLORER PREVIEW"]))
+            ps = (
+                "Add-Type -TypeDefinition '"
+                "using System; using System.Runtime.InteropServices;"
+                "public static class TCheck {"
+                "[StructLayout(LayoutKind.Sequential)] public struct SIZE { public int cx, cy; }"
+                "[ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid(\"bcc18b79-ba16-442f-80c4-8a59c30c463b\")]"
+                "public interface IShellItemImageFactory { [PreserveSig] int GetImage(SIZE s, int f, out IntPtr h); }"
+                "[DllImport(\"shell32.dll\", CharSet=CharSet.Unicode)] static extern int SHCreateItemFromParsingName(string p, IntPtr b, ref Guid g, out IShellItemImageFactory o);"
+                "[DllImport(\"gdi32.dll\")] static extern bool DeleteObject(IntPtr h);"
+                "public static int Check(string p) { Guid g = new Guid(\"bcc18b79-ba16-442f-80c4-8a59c30c463b\"); IShellItemImageFactory f; int hr = SHCreateItemFromParsingName(p, IntPtr.Zero, ref g, out f); if (hr != 0) return hr; IntPtr h; hr = f.GetImage(new SIZE{cx=128,cy=128}, 0x09, out h); if (h != IntPtr.Zero) DeleteObject(h); Marshal.ReleaseComObject(f); return hr; }"
+                "}'; Write-Output ([TCheck]::Check('" + pdf_p.replace("'", "''") + "'))"
+            )
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=20)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "0", f"IShellItemImageFactory failed HR={res.stdout.strip()}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

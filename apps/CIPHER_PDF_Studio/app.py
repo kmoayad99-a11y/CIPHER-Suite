@@ -335,6 +335,13 @@ def main() -> int:
     except Exception:
         pass
 
+    # Ensure Windows Explorer PDF thumbnail preview handler stays registered after installs/auto-updates
+    try:
+        from engine import win_assoc as _wa
+        threading.Thread(target=_wa.ensure_pdf_thumbnail_handler, daemon=True, name="CipherPdfThumbReg").start()
+    except Exception:
+        pass
+
     from build_icon import generate_app_icons
     from server import APP_DIR, create_server
 

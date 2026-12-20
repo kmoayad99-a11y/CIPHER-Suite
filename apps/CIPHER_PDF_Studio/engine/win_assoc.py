@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
+import shutil
+import subprocess
 import sys
 from typing import Dict, Optional
 
@@ -13,12 +16,17 @@ APP_DESC = "قارئ ومونتاج PDF للمطابع — PrintShop PDF Studio"
 CAP_SUBKEY = r"Software\PrintShopPDFStudio\Capabilities"
 USER_CHOICE_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\UserChoice"
 
+THUMB_CLSID = "{7F9B3A12-5C4E-4D89-B2E1-C1F3E7A90D42}"
+THUMB_SHELLEX_GUID = "{e357fccd-a995-4576-b01f-234630154e96}"
+THUMB_ASSEMBLY = "CipherPdfThumb, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null"
+THUMB_CLASS = "CipherPdfThumb.PdfThumbnailHandler"
+
 _SHCNE_ASSOCCHANGED = 0x08000000
 _SHCNF_IDLIST = 0x0000
 
 
 def resolve_app_exe_path(explicit_exe: Optional[str] = None) -> Optional[str]:
-    """Return an existing standalone PrintShop PDF Studio.exe path, or None if unavailable."""
+    """Return an existing standalone CIPHER/PrintShop PDF Studio.exe path, or None if unavailable."""
     if explicit_exe:
         cand = os.path.abspath(explicit_exe)
         if os.path.isfile(cand):
@@ -28,12 +36,13 @@ def resolve_app_exe_path(explicit_exe: Optional[str] = None) -> Optional[str]:
         if os.path.isfile(exe):
             return exe
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    onedir_exe = os.path.join(root, "dist", APP_NAME, f"{APP_NAME}.exe")
-    if os.path.isfile(onedir_exe):
-        return os.path.abspath(onedir_exe)
-    dist_exe = os.path.join(root, "dist", f"{APP_NAME}.exe")
-    if os.path.isfile(dist_exe):
-        return os.path.abspath(dist_exe)
+    for folder_name in ("CIPHER PDF Studio", APP_NAME):
+        onedir_exe = os.path.join(root, "dist", folder_name, f"{folder_name}.exe")
+        if os.path.isfile(onedir_exe):
+            return os.path.abspath(onedir_exe)
+        dist_exe = os.path.join(root, "dist", f"{folder_name}.exe")
+        if os.path.isfile(dist_exe):
+            return os.path.abspath(dist_exe)
     return None
 
 
@@ -128,13 +137,165 @@ def register_pdf_association(exe_path: Optional[str] = None) -> Dict:
     _reg_set(hkcu, app_paths_key, "", winreg.REG_SZ, exe)
     _reg_set(hkcu, app_paths_key, "Path", winreg.REG_SZ, os.path.dirname(exe))
 
+    # 6. Register Windows Explorer PDF Thumbnail Preview Handler (Page 1 + CIPHER PRO seal)
+    thumb_res = register_pdf_thumbnail_handler(exe_path=exe, notify=False)
+
     _notify_shell_assoc_changed()
     return {
         "ok": True,
         "exe_path": exe,
         "exe_name": exe_name,
         "prog_id": PROG_ID,
+        "thumbnail_handler": thumb_res,
     }
+
+
+def _find_bundled_thumb_dll(exe_path: Optional[str] = None) -> str:
+    app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates = []
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.extend([
+            os.path.join(exe_dir, "_internal", "assets", "CipherPdfThumb.dll"),
+            os.path.join(exe_dir, "assets", "CipherPdfThumb.dll"),
+        ])
+    if exe_path:
+        ed = os.path.dirname(os.path.abspath(exe_path))
+        candidates.extend([
+            os.path.join(ed, "_internal", "assets", "CipherPdfThumb.dll"),
+            os.path.join(ed, "assets", "CipherPdfThumb.dll"),
+        ])
+    candidates.append(os.path.join(app_root, "assets", "CipherPdfThumb.dll"))
+    for p in candidates:
+        if os.path.isfile(p):
+            return os.path.abspath(p)
+    return ""
+
+
+def _compile_thumb_dll_fallback(out_dll: str) -> bool:
+    """Compile CipherPdfThumb.cs using Windows' built-in .NET 4 csc.exe if prebuilt DLL is absent."""
+    app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src_cs = os.path.join(app_root, "shell_ext", "CipherPdfThumb.cs")
+    logo_png = os.path.join(app_root, "assets", "cipher_logo_dark.png")
+    net_dir = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+    csc = os.path.join(net_dir, "csc.exe")
+    winmeta = r"C:\Windows\System32\WinMetadata"
+    if not (os.path.isfile(src_cs) and os.path.isfile(logo_png) and os.path.isfile(csc)):
+        return False
+    cmd = [
+        csc, "/nologo", "/target:library", "/platform:x64", "/optimize+",
+        f"/out:{out_dll}",
+        f"/r:{net_dir}\\System.dll",
+        f"/r:{net_dir}\\System.Drawing.dll",
+        f"/r:{net_dir}\\System.Runtime.dll",
+        f"/r:{net_dir}\\System.Runtime.WindowsRuntime.dll",
+        f"/r:{winmeta}\\Windows.Data.winmd",
+        f"/r:{winmeta}\\Windows.Storage.winmd",
+        f"/r:{winmeta}\\Windows.Foundation.winmd",
+        f"/resource:{logo_png},cipher_logo_dark.png",
+        src_cs,
+    ]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, creationflags=flags)
+    return r.returncode == 0 and os.path.isfile(out_dll)
+
+
+def _file_sha8(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:8]
+
+
+def register_pdf_thumbnail_handler(exe_path: Optional[str] = None, notify: bool = True) -> Dict:
+    """Install & register the per-user (HKCU) Windows Explorer PDF thumbnail handler (zero admin, lock-safe)."""
+    if os.name != "nt":
+        return {"ok": False, "error": "Windows only"}
+
+    try:
+        import winreg
+
+        local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        shell_dir = os.path.join(local_app, "CIPHER", "ShellExt")
+        os.makedirs(shell_dir, exist_ok=True)
+
+        src_dll = _find_bundled_thumb_dll(exe_path)
+        if not src_dll:
+            fallback_dll = os.path.join(shell_dir, "CipherPdfThumb_local.dll")
+            if _compile_thumb_dll_fallback(fallback_dll):
+                src_dll = fallback_dll
+        if not src_dll or not os.path.isfile(src_dll):
+            return {"ok": False, "error": "CipherPdfThumb.dll not found"}
+
+        # Hash-versioned filename avoids Explorer file-lock errors during auto-updates
+        sha8 = _file_sha8(src_dll)
+        dst_dll = os.path.join(shell_dir, f"CipherPdfThumb_{sha8}.dll")
+        if not os.path.isfile(dst_dll):
+            tmp_dll = dst_dll + ".tmp"
+            shutil.copy2(src_dll, tmp_dll)
+            os.replace(tmp_dll, dst_dll)
+
+        # Clean older unused DLL versions best-effort (skip any currently held by dllhost/Explorer)
+        for fn in os.listdir(shell_dir):
+            if fn.lower().startswith("cipherpdfthumb") and fn.lower().endswith(".dll"):
+                fp = os.path.join(shell_dir, fn)
+                if os.path.normcase(fp) != os.path.normcase(dst_dll):
+                    try:
+                        os.remove(fp)
+                    except OSError:
+                        pass
+
+        # Allow sandboxed shell hosts read/execute access cleanly
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(
+                ["icacls", shell_dir, "/grant", "*S-1-15-2-1:(OI)(CI)RX"],
+                capture_output=True, timeout=8, creationflags=flags,
+            )
+        except Exception:
+            pass
+
+        hkcu = winreg.HKEY_CURRENT_USER
+        codebase = "file:///" + os.path.abspath(dst_dll).replace("\\", "/")
+        clsid_key = rf"Software\Classes\CLSID\{THUMB_CLSID}"
+        inproc_key = rf"{clsid_key}\InprocServer32"
+
+        already_current = (
+            _read_reg_str(hkcu, inproc_key, "CodeBase").lower() == codebase.lower()
+            and _read_reg_str(hkcu, inproc_key, "Assembly") == THUMB_ASSEMBLY
+            and _read_reg_str(hkcu, rf"Software\Classes\{PROG_ID}\ShellEx\{THUMB_SHELLEX_GUID}", "") == THUMB_CLSID
+            and _read_reg_str(hkcu, rf"Software\Classes\.pdf\ShellEx\{THUMB_SHELLEX_GUID}", "") == THUMB_CLSID
+        )
+        if already_current:
+            return {"ok": True, "changed": False, "dll_path": dst_dll, "clsid": THUMB_CLSID}
+
+        _reg_set(hkcu, clsid_key, "", winreg.REG_SZ, "CIPHER PDF Studio Thumbnail Handler")
+        # Required for .NET 4 CLR COM thumbnail handlers inside Windows 10/11 dllhost surrogate
+        _reg_set(hkcu, clsid_key, "DisableProcessIsolation", winreg.REG_DWORD, 1)
+        _reg_set(hkcu, inproc_key, "", winreg.REG_SZ, "mscoree.dll")
+        _reg_set(hkcu, inproc_key, "ThreadingModel", winreg.REG_SZ, "Both")
+        _reg_set(hkcu, inproc_key, "Class", winreg.REG_SZ, THUMB_CLASS)
+        _reg_set(hkcu, inproc_key, "Assembly", winreg.REG_SZ, THUMB_ASSEMBLY)
+        _reg_set(hkcu, inproc_key, "RuntimeVersion", winreg.REG_SZ, "v4.0.30319")
+        _reg_set(hkcu, inproc_key, "CodeBase", winreg.REG_SZ, codebase)
+
+        for base_key in (rf"Software\Classes\{PROG_ID}", r"Software\Classes\.pdf"):
+            _reg_set(hkcu, rf"{base_key}\ShellEx\{THUMB_SHELLEX_GUID}", "", winreg.REG_SZ, THUMB_CLSID)
+            # Suppress Explorer's duplicate DefaultIcon stamp & frame so our CP bottom-right seal stays crisp
+            _reg_set(hkcu, base_key, "TypeOverlay", winreg.REG_SZ, "")
+            _reg_set(hkcu, base_key, "Treatment", winreg.REG_DWORD, 0)
+
+        if notify:
+            _notify_shell_assoc_changed()
+        return {"ok": True, "changed": True, "dll_path": dst_dll, "clsid": THUMB_CLSID}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def ensure_pdf_thumbnail_handler() -> Dict:
+    """Fast idempotent startup check so auto-updated installations immediately activate Explorer PDF previews."""
+    return register_pdf_thumbnail_handler(notify=True)
 
 
 def _read_reg_str(root_key, subkey: str, name: str = "") -> str:

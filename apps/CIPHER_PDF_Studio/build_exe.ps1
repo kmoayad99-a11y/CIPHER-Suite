@@ -9,11 +9,13 @@ try {
     Stop-Process -Name "PrintShop PDF Studio" -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 300
 
-    Write-Output "=== 1. Verifying CIPHER PDF Studio Icons ==="
+    Write-Output "=== 1. Verifying CIPHER PDF Studio Icons & Explorer Thumbnail DLL ==="
     if (-not (Test-Path (Join-Path $AppDir "assets\app_icon.ico"))) {
         & $PyExe (Join-Path $AppDir "build_icon.py")
         if ($LASTEXITCODE -ne 0) { throw "Failed to generate icons." }
     }
+    & (Join-Path $AppDir "shell_ext\build_thumb_dll.ps1")
+    if ($LASTEXITCODE -ne 0) { throw "Failed to build CipherPdfThumb.dll." }
 
     $CommonArgs = @(
         "--noconfirm",
@@ -26,6 +28,7 @@ try {
         "--version-file", "version_info.txt",
         "--add-data", "web;web",
         "--add-data", "assets;assets",
+        "--add-data", "update_config.json;.",
         "--collect-binaries", "pymupdf",
         "--collect-submodules", "pymupdf",
         "--collect-binaries", "pikepdf",
