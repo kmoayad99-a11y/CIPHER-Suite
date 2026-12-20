@@ -46,11 +46,67 @@ def resolve_app_exe_path(explicit_exe: Optional[str] = None) -> Optional[str]:
     return None
 
 
-def _notify_shell_assoc_changed() -> None:
+def _notify_shell_assoc_changed(refresh_cache: bool = False) -> None:
     try:
         ctypes.windll.shell32.SHChangeNotify(_SHCNE_ASSOCCHANGED, _SHCNF_IDLIST, None, None)
     except Exception:
         pass
+    if refresh_cache and os.name == "nt":
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(["ie4uinit.exe", "-show"], creationflags=flags, close_fds=True)
+        except Exception:
+            pass
+
+
+def _get_shell_ext_dir() -> str:
+    local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    shell_dir = os.path.join(local_app, "CIPHER", "ShellExt")
+    os.makedirs(shell_dir, exist_ok=True)
+    return shell_dir
+
+
+def _grant_shell_ext_acl(shell_dir: str) -> None:
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            ["icacls", shell_dir, "/grant", "*S-1-15-2-1:(OI)(CI)RX"],
+            capture_output=True, timeout=8, creationflags=flags,
+        )
+    except Exception:
+        pass
+
+
+def _install_permanent_app_icon(exe_path: Optional[str] = None) -> str:
+    """Copy app_icon.ico into %LOCALAPPDATA%\\CIPHER\\ShellExt\\cipher_pdf.ico and return '\"path\",0'."""
+    app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ico_candidates = []
+    if getattr(sys, "frozen", False):
+        ed = os.path.dirname(os.path.abspath(sys.executable))
+        ico_candidates.extend([
+            os.path.join(ed, "_internal", "assets", "app_icon.ico"),
+            os.path.join(ed, "assets", "app_icon.ico"),
+        ])
+    if exe_path:
+        ed2 = os.path.dirname(os.path.abspath(exe_path))
+        ico_candidates.extend([
+            os.path.join(ed2, "_internal", "assets", "app_icon.ico"),
+            os.path.join(ed2, "assets", "app_icon.ico"),
+        ])
+    ico_candidates.append(os.path.join(app_root, "assets", "app_icon.ico"))
+    src_ico = next((os.path.abspath(p) for p in ico_candidates if os.path.isfile(p)), "")
+    if not src_ico:
+        return ""
+    try:
+        shell_dir = _get_shell_ext_dir()
+        dst_ico = os.path.join(shell_dir, "cipher_pdf.ico")
+        if (not os.path.isfile(dst_ico)) or _file_sha8(src_ico) != _file_sha8(dst_ico):
+            tmp_ico = dst_ico + ".tmp"
+            shutil.copy2(src_ico, tmp_ico)
+            os.replace(tmp_ico, dst_ico)
+        return f'"{os.path.abspath(dst_ico)}",0'
+    except Exception:
+        return f'"{src_ico}",0'
 
 
 def _reg_set(root_key, subkey: str, name: str, reg_type: int, value) -> None:
@@ -93,15 +149,8 @@ def register_pdf_association(exe_path: Optional[str] = None) -> Dict:
 
     hkcu = winreg.HKEY_CURRENT_USER
     exe_name = os.path.basename(exe)
-    exe_dir = os.path.dirname(exe)
-    app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    ico_candidates = [
-        os.path.join(exe_dir, "_internal", "assets", "app_icon.ico"),
-        os.path.join(exe_dir, "assets", "app_icon.ico"),
-        os.path.join(app_root, "assets", "app_icon.ico"),
-    ]
-    ico_file = next((p for p in ico_candidates if os.path.isfile(p)), "")
-    icon_val = ico_file if ico_file else f'"{exe}",0'
+    perm_icon = _install_permanent_app_icon(exe)
+    icon_val = perm_icon if perm_icon else f'"{exe}",0'
     cmd_val = f'"{exe}" "{app_script}" "%1"' if use_pythonw else f'"{exe}" "%1"'
 
     # 1. ProgID definition
@@ -140,7 +189,7 @@ def register_pdf_association(exe_path: Optional[str] = None) -> Dict:
     # 6. Register Windows Explorer PDF Thumbnail Preview Handler (Page 1 + CIPHER PRO seal)
     thumb_res = register_pdf_thumbnail_handler(exe_path=exe, notify=False)
 
-    _notify_shell_assoc_changed()
+    _notify_shell_assoc_changed(refresh_cache=True)
     return {
         "ok": True,
         "exe_path": exe,
@@ -190,6 +239,7 @@ def _compile_thumb_dll_fallback(out_dll: str) -> bool:
         f"/r:{net_dir}\\System.Runtime.dll",
         f"/r:{net_dir}\\System.Runtime.WindowsRuntime.dll",
         f"/r:{winmeta}\\Windows.Data.winmd",
+        f"/r:{winmeta}\\Windows.Graphics.winmd",
         f"/r:{winmeta}\\Windows.Storage.winmd",
         f"/r:{winmeta}\\Windows.Foundation.winmd",
         f"/resource:{logo_png},cipher_logo_dark.png",
@@ -208,17 +258,33 @@ def _file_sha8(path: str) -> str:
     return h.hexdigest()[:8]
 
 
+def _reg_value_exists(root_key, subkey: str, name: str) -> bool:
+    import winreg
+
+    try:
+        with winreg.OpenKey(root_key, subkey, 0, winreg.KEY_READ) as key:
+            winreg.QueryValueEx(key, name)
+            return True
+    except Exception:
+        return False
+
+
+def _is_our_prog_id(prog_id: str) -> bool:
+    low = (prog_id or "").strip().lower()
+    if not low:
+        return False
+    return any(tok in low for tok in ("printshoppdfstudio", "cipher", "pythonw.exe", "python.exe"))
+
+
 def register_pdf_thumbnail_handler(exe_path: Optional[str] = None, notify: bool = True) -> Dict:
-    """Install & register the per-user (HKCU) Windows Explorer PDF thumbnail handler (zero admin, lock-safe)."""
+    """Install & register the isolated per-user (HKCU) Windows Explorer PDF thumbnail handler & icons."""
     if os.name != "nt":
         return {"ok": False, "error": "Windows only"}
 
     try:
         import winreg
 
-        local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-        shell_dir = os.path.join(local_app, "CIPHER", "ShellExt")
-        os.makedirs(shell_dir, exist_ok=True)
+        shell_dir = _get_shell_ext_dir()
 
         src_dll = _find_bundled_thumb_dll(exe_path)
         if not src_dll:
@@ -246,49 +312,93 @@ def register_pdf_thumbnail_handler(exe_path: Optional[str] = None, notify: bool 
                     except OSError:
                         pass
 
-        # Allow sandboxed shell hosts read/execute access cleanly
-        try:
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            subprocess.run(
-                ["icacls", shell_dir, "/grant", "*S-1-15-2-1:(OI)(CI)RX"],
-                capture_output=True, timeout=8, creationflags=flags,
-            )
-        except Exception:
-            pass
+        icon_val = _install_permanent_app_icon(exe_path)
+        _grant_shell_ext_acl(shell_dir)
 
         hkcu = winreg.HKEY_CURRENT_USER
         codebase = "file:///" + os.path.abspath(dst_dll).replace("\\", "/")
         clsid_key = rf"Software\Classes\CLSID\{THUMB_CLSID}"
         inproc_key = rf"{clsid_key}\InprocServer32"
 
+        user_choice = _read_reg_str(hkcu, USER_CHOICE_SUBKEY, "ProgId").strip()
+        running_via_pythonw = (not getattr(sys, "frozen", False)) and (
+            os.path.basename(sys.executable).lower() in ("pythonw.exe", "python.exe")
+        )
+
+        # Attach thumbnail provider + empty TypeOverlay to our ProgID, .pdf, SystemFileAssociations, pythonw, & UserChoice
+        shell_targets = [
+            rf"Software\Classes\{PROG_ID}",
+            r"Software\Classes\.pdf",
+            r"Software\Classes\SystemFileAssociations\.pdf",
+        ]
+        if running_via_pythonw or _read_reg_str(hkcu, r"Software\Classes\Applications\pythonw.exe", "FriendlyAppName"):
+            shell_targets.append(r"Software\Classes\Applications\pythonw.exe")
+        if user_choice:
+            uc_key = rf"Software\Classes\{user_choice}"
+            if uc_key.lower() not in {t.lower() for t in shell_targets}:
+                shell_targets.append(uc_key)
+
+        icon_targets = [
+            rf"Software\Classes\{PROG_ID}",
+            r"Software\Classes\.pdf",
+            r"Software\Classes\SystemFileAssociations\.pdf",
+        ]
+        if running_via_pythonw or _read_reg_str(hkcu, r"Software\Classes\Applications\pythonw.exe", "FriendlyAppName"):
+            icon_targets.append(r"Software\Classes\Applications\pythonw.exe")
+        if user_choice and _is_our_prog_id(user_choice):
+            uc_key = rf"Software\Classes\{user_choice}"
+            if uc_key.lower() not in {t.lower() for t in icon_targets}:
+                icon_targets.append(uc_key)
+
         already_current = (
             _read_reg_str(hkcu, inproc_key, "CodeBase").lower() == codebase.lower()
             and _read_reg_str(hkcu, inproc_key, "Assembly") == THUMB_ASSEMBLY
-            and _read_reg_str(hkcu, rf"Software\Classes\{PROG_ID}\ShellEx\{THUMB_SHELLEX_GUID}", "") == THUMB_CLSID
-            and _read_reg_str(hkcu, rf"Software\Classes\.pdf\ShellEx\{THUMB_SHELLEX_GUID}", "") == THUMB_CLSID
+            and _read_reg_str(hkcu, inproc_key, "ThreadingModel") == "Free"
+            and (not _reg_value_exists(hkcu, clsid_key, "DisableProcessIsolation"))
+            and all(
+                _read_reg_str(hkcu, rf"{bk}\ShellEx\{THUMB_SHELLEX_GUID}", "") == THUMB_CLSID
+                and _reg_value_exists(hkcu, bk, "TypeOverlay")
+                and _read_reg_str(hkcu, bk, "TypeOverlay") == ""
+                for bk in shell_targets
+            )
+            and (
+                (not icon_val)
+                or all(_read_reg_str(hkcu, rf"{ik}\DefaultIcon", "") == icon_val for ik in icon_targets)
+            )
         )
         if already_current:
             return {"ok": True, "changed": False, "dll_path": dst_dll, "clsid": THUMB_CLSID}
 
         _reg_set(hkcu, clsid_key, "", winreg.REG_SZ, "CIPHER PDF Studio Thumbnail Handler")
-        # Required for .NET 4 CLR COM thumbnail handlers inside Windows 10/11 dllhost surrogate
-        _reg_set(hkcu, clsid_key, "DisableProcessIsolation", winreg.REG_DWORD, 1)
+        # Run safely out-of-process in Windows' isolated dllhost.exe surrogate (never in explorer.exe)
+        _reg_delete_value_if_exists(hkcu, clsid_key, "DisableProcessIsolation")
         _reg_set(hkcu, inproc_key, "", winreg.REG_SZ, "mscoree.dll")
-        _reg_set(hkcu, inproc_key, "ThreadingModel", winreg.REG_SZ, "Both")
+        # Pure MTA avoids COM STA re-entrancy inside dllhost.exe when Explorer extracts many thumbnails concurrently
+        _reg_set(hkcu, inproc_key, "ThreadingModel", winreg.REG_SZ, "Free")
         _reg_set(hkcu, inproc_key, "Class", winreg.REG_SZ, THUMB_CLASS)
         _reg_set(hkcu, inproc_key, "Assembly", winreg.REG_SZ, THUMB_ASSEMBLY)
         _reg_set(hkcu, inproc_key, "RuntimeVersion", winreg.REG_SZ, "v4.0.30319")
         _reg_set(hkcu, inproc_key, "CodeBase", winreg.REG_SZ, codebase)
 
-        for base_key in (rf"Software\Classes\{PROG_ID}", r"Software\Classes\.pdf"):
+        for base_key in shell_targets:
             _reg_set(hkcu, rf"{base_key}\ShellEx\{THUMB_SHELLEX_GUID}", "", winreg.REG_SZ, THUMB_CLSID)
-            # Suppress Explorer's duplicate DefaultIcon stamp & frame so our CP bottom-right seal stays crisp
+            # Suppress Explorer's default app overlay (which would stamp pythonw.exe's icon over our CP seal!)
             _reg_set(hkcu, base_key, "TypeOverlay", winreg.REG_SZ, "")
             _reg_set(hkcu, base_key, "Treatment", winreg.REG_DWORD, 0)
 
+        if icon_val:
+            for ik in icon_targets:
+                _reg_set(hkcu, rf"{ik}\DefaultIcon", "", winreg.REG_SZ, icon_val)
+                if _read_reg_str(hkcu, rf"{ik}\shell\open\command", ""):
+                    _reg_set(hkcu, rf"{ik}\shell\open", "Icon", winreg.REG_SZ, icon_val)
+            _reg_set(hkcu, rf"Software\Classes\{PROG_ID}\Application", "ApplicationName", winreg.REG_SZ, APP_NAME)
+            _reg_set(hkcu, rf"Software\Classes\{PROG_ID}\Application", "ApplicationIcon", winreg.REG_SZ, icon_val)
+            if _read_reg_str(hkcu, CAP_SUBKEY, "ApplicationName"):
+                _reg_set(hkcu, CAP_SUBKEY, "ApplicationIcon", winreg.REG_SZ, icon_val)
+
         if notify:
-            _notify_shell_assoc_changed()
-        return {"ok": True, "changed": True, "dll_path": dst_dll, "clsid": THUMB_CLSID}
+            _notify_shell_assoc_changed(refresh_cache=True)
+        return {"ok": True, "changed": True, "dll_path": dst_dll, "clsid": THUMB_CLSID, "icon": icon_val}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 

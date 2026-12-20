@@ -274,7 +274,7 @@ def write_installer_cmd(pkg_root: Path, spec: dict) -> None:
         "  \"  $s.TargetPath = $pyw; \" ^\r\n"
         "  \"  $s.Arguments = '\\\"' + $app + '\\\"'; \" ^\r\n"
         "  \"  $s.WorkingDirectory = (Join-Path $dst 'app'); \" ^\r\n"
-        "  \"  if (Test-Path $ico) { $s.IconLocation = $ico }; \" ^\r\n"
+        "  \"  if (Test-Path $ico) { $s.IconLocation = ($ico + ',0') }; \" ^\r\n"
         "  \"  $s.Save() }\"\r\n"
         "\r\n"
         f"{reg_line}"

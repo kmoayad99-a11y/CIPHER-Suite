@@ -18,6 +18,7 @@ if (-not (Test-Path $LogoPng)) { throw "Logo not found at $LogoPng" }
     /r:"$NetDir\System.Runtime.dll" `
     /r:"$NetDir\System.Runtime.WindowsRuntime.dll" `
     /r:"$WinMeta\Windows.Data.winmd" `
+    /r:"$WinMeta\Windows.Graphics.winmd" `
     /r:"$WinMeta\Windows.Storage.winmd" `
     /r:"$WinMeta\Windows.Foundation.winmd" `
     /resource:"$LogoPng,cipher_logo_dark.png" `

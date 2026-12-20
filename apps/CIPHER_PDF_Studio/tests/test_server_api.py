@@ -689,6 +689,14 @@ class TestServerApi(unittest.TestCase):
         r2 = win_assoc.ensure_pdf_thumbnail_handler()
         self.assertTrue(r2.get("ok") and not r2.get("changed"))
 
+        import winreg
+        hkcu = winreg.HKEY_CURRENT_USER
+        clsid_key = rf"Software\Classes\CLSID\{win_assoc.THUMB_CLSID}"
+        self.assertFalse(win_assoc._reg_value_exists(hkcu, clsid_key, "DisableProcessIsolation"))
+        self.assertEqual(win_assoc._read_reg_str(hkcu, rf"{clsid_key}\InprocServer32", "ThreadingModel"), "Free")
+        self.assertTrue(win_assoc._read_reg_str(hkcu, rf"Software\Classes\{win_assoc.PROG_ID}\DefaultIcon", "").endswith('cipher_pdf.ico",0'))
+        self.assertEqual(win_assoc._read_reg_str(hkcu, rf"Software\Classes\{win_assoc.PROG_ID}", "TypeOverlay"), "")
+
         # Verify Windows Shell IShellItemImageFactory invokes our COM handler cleanly
         import subprocess
         with tempfile.TemporaryDirectory(prefix="ps_thumb_chk_") as td:
