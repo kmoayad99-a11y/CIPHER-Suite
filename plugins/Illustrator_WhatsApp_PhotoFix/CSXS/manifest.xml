@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<ExtensionManifest Version="7.0" ExtensionBundleId="com.printshop.photofix" ExtensionBundleVersion="1.0.8" ExtensionBundleName="CIPHER Photo Fix" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<ExtensionManifest Version="7.0" ExtensionBundleId="com.printshop.photofix" ExtensionBundleVersion="1.0.9" ExtensionBundleName="CIPHER Photo Fix" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <ExtensionList>
-    <Extension Id="com.printshop.photofix.panel" Version="1.0.8" />
+    <Extension Id="com.printshop.photofix.panel" Version="1.0.9" />
   </ExtensionList>
   <ExecutionEnvironment>
     <HostList>

@@ -7,10 +7,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import ctypes
 import ctypes.wintypes as wt
 import hashlib
+import io
 import os
+import queue
 import re
 import struct
 import tempfile
@@ -19,7 +22,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Callable
 
 import fitz  # PyMuPDF
-from PIL import Image, ImageWin
+from PIL import Image, ImageOps, ImageWin
 import win32con
 import win32gui
 import win32print
@@ -77,6 +80,49 @@ _winspool.DocumentPropertiesW.restype = ctypes.c_long
 
 _gdi32.CreateDCW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, ctypes.c_void_p]
 _gdi32.CreateDCW.restype = ctypes.c_void_p
+_gdi32.GetObjectType.argtypes = [ctypes.c_void_p]
+_gdi32.GetObjectType.restype = wt.DWORD
+_gdi32.ExtEscape.argtypes = [
+    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+]
+_gdi32.ExtEscape.restype = ctypes.c_int
+_gdi32.StretchDIBits.argtypes = [
+    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_void_p, wt.UINT, wt.DWORD,
+]
+_gdi32.StretchDIBits.restype = ctypes.c_int
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wt.DWORD),
+        ("biWidth", wt.LONG),
+        ("biHeight", wt.LONG),
+        ("biPlanes", wt.WORD),
+        ("biBitCount", wt.WORD),
+        ("biCompression", wt.DWORD),
+        ("biSizeImage", wt.DWORD),
+        ("biXPelsPerMeter", wt.LONG),
+        ("biYPelsPerMeter", wt.LONG),
+        ("biClrUsed", wt.DWORD),
+        ("biClrImportant", wt.DWORD),
+    ]
+
+
+_GRAY8_PALETTE = b"".join(struct.pack("<BBBB", i, i, i, 0) for i in range(256))
+_MONO1_PALETTE = struct.pack("<BBBBBBBB", 0, 0, 0, 0, 255, 255, 255, 0)
+_LUT_1BIT = [0 if x < 185 else 255 for x in range(256)]
+_OBJ_DC = 3
+_QUERYESCSUPPORT = 8
+_CHECKJPEGFORMAT = 4119
+_BI_RGB = 0
+_BI_JPEG = 4
+_DIB_RGB_COLORS = 0
+_SRCCOPY = 0x00CC0020
+_DM_CACHE_LOCK = threading.Lock()
+_DEVMODE_PARSE_CACHE: dict[tuple[str, bool, bytes], dict[str, Any]] = {}
+_FINISHING_CACHE: dict[tuple[str, bytes], bool] = {}
 
 
 PAPER_NAME_TO_DMPAPER: dict[str, int] = {
@@ -386,6 +432,12 @@ def _parse_devmode_to_app_settings(printer_name: str, raw_dm: bytes, caps: dict[
     if not raw_dm or len(raw_dm) < 100:
         return parsed
 
+    cache_key = (printer_name, bool(caps.get("color_supported", False)), hashlib.md5(raw_dm).digest())
+    with _DM_CACHE_LOCK:
+        cached = _DEVMODE_PARSE_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
     # 1. Read standard DEVMODEW public fields
     dm_fields = struct.unpack_from("<I", raw_dm, 72)[0]
     dm_orient = struct.unpack_from("<h", raw_dm, 76)[0]
@@ -544,6 +596,10 @@ def _parse_devmode_to_app_settings(printer_name: str, raw_dm: bytes, caps: dict[
     if not caps.get("color_supported", False):
         parsed["color_mode"] = "auto"
 
+    with _DM_CACHE_LOCK:
+        if len(_DEVMODE_PARSE_CACHE) >= 128:
+            _DEVMODE_PARSE_CACHE.clear()
+        _DEVMODE_PARSE_CACHE[cache_key] = dict(parsed)
     return parsed
 
 
@@ -567,6 +623,7 @@ def get_printer_capabilities(printer_name: str, include_pt: bool = True) -> dict
         "jobs": 0,
         "duplex_supported": False,
         "color_supported": True,
+        "max_copies": 1,
         "staple_supported": False,
         "staple_schema": "none",
         "staple_feature": "",
@@ -600,6 +657,12 @@ def get_printer_capabilities(printer_name: str, include_pt: bool = True) -> dict
         try:
             color = win32print.DeviceCapabilities(printer_name, port, win32con.DC_COLORDEVICE)
             caps["color_supported"] = bool(color and color > 0)
+        except Exception:
+            pass
+
+        try:
+            mc = int(win32print.DeviceCapabilities(printer_name, port, win32con.DC_COPIES) or 1)
+            caps["max_copies"] = max(1, mc)
         except Exception:
             pass
 
@@ -680,6 +743,7 @@ def build_synced_devmode_bytes(
     force_simplex: bool = False,
     for_dialog_copies: int | None = None,
     base_dm_override: bytes | None = None,
+    hardware_copies: int | None = None,
 ) -> bytes | None:
     """Build an authoritative full DEVMODEW buffer that preserves 100% of Canon Fiery & RICOH private
     driver settings (Heavy Cardstock / 300gsm / Coated / Paper Catalog / Fuser Heat / ColorWise / Bypass Tray).
@@ -703,7 +767,12 @@ def build_synced_devmode_bytes(
     paper_size = str(eff.get("paper_size", "auto") or "auto").lower()
     tray_name = str(eff.get("tray", "") or "").strip()
     color_mode = str(eff.get("color_mode", "auto") or "auto").lower()
-    copies_val = for_dialog_copies if for_dialog_copies is not None else 1
+    if for_dialog_copies is not None:
+        copies_val = for_dialog_copies
+    elif hardware_copies is not None:
+        copies_val = hardware_copies
+    else:
+        copies_val = 1
 
     base_is_bw = base_parsed.get("color_mode") == "bw"
     if not base_is_bw and base_dm and len(base_dm) >= 94:
@@ -749,6 +818,12 @@ def build_synced_devmode_bytes(
             struct.pack_into("<h", raw, 86, want_copies)
             dm_fields |= win32con.DM_COPIES
             public_changed = True
+        if want_copies > 1 and len(raw) >= 102:
+            cur_collate = struct.unpack_from("<h", raw, 100)[0]
+            if cur_collate != win32con.DMCOLLATE_TRUE:
+                struct.pack_into("<h", raw, 100, win32con.DMCOLLATE_TRUE)
+                dm_fields |= win32con.DM_COLLATE
+                public_changed = True
 
         if want_dm_orient != base_dm_orient:
             struct.pack_into("<h", raw, 76, want_dm_orient)
@@ -945,8 +1020,12 @@ def build_synced_devmode_bytes(
         struct.pack_into("<h", raw, 76, want_dm_orient)
         dm_fields |= win32con.DM_ORIENTATION
 
-        struct.pack_into("<h", raw, 86, max(1, min(999, int(copies_val))))
+        want_copies_p2 = max(1, min(999, int(copies_val)))
+        struct.pack_into("<h", raw, 86, want_copies_p2)
         dm_fields |= win32con.DM_COPIES
+        if want_copies_p2 > 1 and len(raw) >= 102:
+            struct.pack_into("<h", raw, 100, win32con.DMCOLLATE_TRUE)
+            dm_fields |= win32con.DM_COLLATE
 
         if effective_two_sided == "long_edge":
             struct.pack_into("<h", raw, 94, win32con.DMDUP_VERTICAL)
@@ -1187,48 +1266,159 @@ def _has_finishing_boundary(
         return True
     if not raw_dm:
         return False
+    fin_key = (printer_name, hashlib.md5(raw_dm).digest())
+    with _DM_CACHE_LOCK:
+        fin_cached = _FINISHING_CACHE.get(fin_key)
+    if fin_cached is not None:
+        return fin_cached
+
+    result = False
     try:
         parsed = _parse_devmode_to_app_settings(printer_name, raw_dm, caps)
         if str(parsed.get("staple", "none") or "none").lower() != "none":
-            return True
-        if parsed.get("driver_staple_raw"):
-            return True
-        if parsed.get("driver_booklet"):
-            return True
+            result = True
+        elif parsed.get("driver_staple_raw"):
+            result = True
+        elif parsed.get("driver_booklet"):
+            result = True
     except Exception:
         pass
     # Also inspect raw PrintTicket for driver-set Hole Punch or Fold (e.g. enabled inside Printer Preferences)
-    hpt = ctypes.c_void_p()
-    try:
-        if _prntvpt.PTOpenProvider(printer_name, 1, ctypes.byref(hpt)) == 0:
-            st = ctypes.c_void_p()
-            _ole32.CreateStreamOnHGlobal(None, True, ctypes.byref(st))
-            dm_buf = ctypes.create_string_buffer(raw_dm)
-            if _prntvpt.PTConvertDevModeToPrintTicket(hpt, len(raw_dm), dm_buf, 2, st) == 0:
-                xml = _stream_to_str(st)
-                if xml:
-                    # Match exact finishing feature names only (avoid sub-options like DocumentEFFoldOrder=In or DocumentEFBookletReduce=True!)
-                    for feat_pat in (
-                        r'(?:psk|ns0000):(?:JobHolePunch|DocumentHolePunch|DocumentEFHolePunch|DocumentEFPunchEdge)',
-                        r'(?:psk|ns0000):(?:JobFold|DocumentFold|DocumentEFFold|DocumentEFRIPBooklet|JobBooklet)',
-                    ):
-                        for m in re.finditer(
-                            rf'<psf:Feature[^>]+name="{feat_pat}"[^>]*>.*?<psf:Option[^>]+name="([^"]+)"',
-                            xml,
-                            re.S,
+    if not result:
+        hpt = ctypes.c_void_p()
+        try:
+            if _prntvpt.PTOpenProvider(printer_name, 1, ctypes.byref(hpt)) == 0:
+                st = ctypes.c_void_p()
+                _ole32.CreateStreamOnHGlobal(None, True, ctypes.byref(st))
+                dm_buf = ctypes.create_string_buffer(raw_dm)
+                if _prntvpt.PTConvertDevModeToPrintTicket(hpt, len(raw_dm), dm_buf, 2, st) == 0:
+                    xml = _stream_to_str(st)
+                    if xml:
+                        for feat_pat in (
+                            r'(?:psk|ns0000):(?:JobHolePunch|DocumentHolePunch|DocumentEFHolePunch|DocumentEFPunchEdge)',
+                            r'(?:psk|ns0000):(?:JobFold|DocumentFold|DocumentEFFold|DocumentEFRIPBooklet|JobBooklet)',
                         ):
-                            opt_val = m.group(1).split(":")[-1].strip().lower()
-                            if opt_val and opt_val not in ("none", "false", "off", "no", "disabled", "_none"):
-                                return True
+                            for m in re.finditer(
+                                rf'<psf:Feature[^>]+name="{feat_pat}"[^>]*>.*?<psf:Option[^>]+name="([^"]+)"',
+                                xml,
+                                re.S,
+                            ):
+                                opt_val = m.group(1).split(":")[-1].strip().lower()
+                                if opt_val and opt_val not in ("none", "false", "off", "no", "disabled", "_none"):
+                                    result = True
+                                    break
+                            if result:
+                                break
+        except Exception:
+            pass
+        finally:
+            if hpt.value:
+                try:
+                    _prntvpt.PTCloseProvider(hpt)
+                except Exception:
+                    pass
+    with _DM_CACHE_LOCK:
+        if len(_FINISHING_CACHE) >= 128:
+            _FINISHING_CACHE.clear()
+        _FINISHING_CACHE[fin_key] = result
+    return result
+
+
+def _is_real_gdi_dc(hdc_handle: Any) -> bool:
+    if not hdc_handle:
+        return False
+    try:
+        return int(_gdi32.GetObjectType(int(hdc_handle))) == _OBJ_DC
     except Exception:
-        pass
-    finally:
-        if hpt.value:
-            try:
-                _prntvpt.PTCloseProvider(hpt)
-            except Exception:
-                pass
-    return False
+        return False
+
+
+def _dc_supports_jpeg(hdc_handle: int) -> bool:
+    """True when the Win32 printer DC natively accepts 3-component RGB BI_JPEG passthrough (e.g. Canon Fiery PSCRIPT5)."""
+    if not hdc_handle:
+        return False
+    try:
+        esc_id = ctypes.c_int(_CHECKJPEGFORMAT)
+        if _gdi32.ExtEscape(hdc_handle, _QUERYESCSUPPORT, 4, ctypes.byref(esc_id), 0, None) <= 0:
+            return False
+        probe_img = Image.new("RGB", (16, 16), (255, 255, 255))
+        buf = io.BytesIO()
+        probe_img.save(buf, format="JPEG", quality=88)
+        jbytes = buf.getvalue()
+        chk = ctypes.c_int(0)
+        rc = _gdi32.ExtEscape(hdc_handle, _CHECKJPEGFORMAT, len(jbytes), jbytes, 4, ctypes.byref(chk))
+        return rc > 0 and chk.value == 1
+    except Exception:
+        return False
+
+
+def _pad_gray8_rows(raw: bytes, width: int, height: int) -> bytes:
+    stride = (width + 3) & ~3
+    if stride == width:
+        return raw
+    pad = b"\xff" * (stride - width)
+    return b"".join(raw[r * width : (r + 1) * width] + pad for r in range(height))
+
+
+def _draw_page_payload_to_dc(dc: Any, payload: tuple[Any, ...], draw_rect: tuple[int, int, int, int]) -> None:
+    """Draw a pre-rendered page payload ('blank' | 'jpeg' | 'gray8' | 'dib') onto the Win32 Printer DC."""
+    kind = payload[0]
+    if kind == "blank":
+        return
+    h_out = dc.GetHandleOutput()
+    if kind == "dib":
+        payload[1].draw(h_out, draw_rect)
+        return
+    ox, oy, x1, y1 = draw_rect
+    dw = max(1, int(x1) - int(ox))
+    dh = max(1, int(y1) - int(oy))
+    if kind == "jpeg":
+        _, w, h, jbytes = payload
+        bmi = _BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.biWidth = w
+        bmi.biHeight = h  # BI_JPEG requires positive biHeight (always top-down per MSDN)
+        bmi.biPlanes = 1
+        bmi.biBitCount = 0
+        bmi.biCompression = _BI_JPEG
+        bmi.biSizeImage = len(jbytes)
+        rc = _gdi32.StretchDIBits(
+            int(h_out), int(ox), int(oy), dw, dh, 0, 0, w, h,
+            jbytes, ctypes.byref(bmi), _DIB_RGB_COLORS, _SRCCOPY,
+        )
+        if rc > 0:
+            return
+        fb_img = Image.open(io.BytesIO(jbytes)).convert("RGB")
+        ImageWin.Dib(fb_img).draw(h_out, draw_rect)
+        return
+    if kind == "mono1":
+        _, w, h, raw1 = payload
+        bmi_bytes = struct.pack(
+            "<IiiHHIIiiII", 40, w, -h, 1, 1, _BI_RGB, len(raw1), 0, 0, 2, 2
+        ) + _MONO1_PALETTE
+        rc = _gdi32.StretchDIBits(
+            int(h_out), int(ox), int(oy), dw, dh, 0, 0, w, h,
+            raw1, bmi_bytes, _DIB_RGB_COLORS, _SRCCOPY,
+        )
+        if rc > 0:
+            return
+        fb_img = Image.frombytes("1", (w, h), raw1).convert("RGB")
+        ImageWin.Dib(fb_img).draw(h_out, draw_rect)
+        return
+    if kind == "gray8":
+        _, w, h, padded_raw = payload
+        bmi_bytes = struct.pack(
+            "<IiiHHIIiiII", 40, w, -h, 1, 8, _BI_RGB, len(padded_raw), 0, 0, 256, 256
+        ) + _GRAY8_PALETTE
+        rc = _gdi32.StretchDIBits(
+            int(h_out), int(ox), int(oy), dw, dh, 0, 0, w, h,
+            padded_raw, bmi_bytes, _DIB_RGB_COLORS, _SRCCOPY,
+        )
+        if rc > 0:
+            return
+        stride = (w + 3) & ~3
+        fb_img = Image.frombytes("L", (w, h), padded_raw, "raw", "L", stride, 1).convert("RGB")
+        ImageWin.Dib(fb_img).draw(h_out, draw_rect)
 
 
 def _send_page_sources_to_gdi(
@@ -1241,9 +1431,13 @@ def _send_page_sources_to_gdi(
     cancel_event: threading.Event | None = None,
     output_file: str | None = None,
     raw_devmode_bytes: bytes | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+    progress_offset: int = 0,
+    progress_total: int = 0,
 ) -> None:
     """Render pages from one or more PDF sources into ONE continuous Windows GDI StartDoc..EndDoc stream.
-    A `None` page index emits a clean blank sheet side (used to keep duplex files starting on a fresh front sheet)."""
+    Uses BI_JPEG passthrough (Canon Fiery), cropped 8-bit Grayscale (RICOH/B&W), multi-core bounded prefetch,
+    and per-page payload caching for software-repeated copies."""
     if not page_sources or not any(seq for _, seq in page_sources):
         return
 
@@ -1274,50 +1468,268 @@ def _send_page_sources_to_gdi(
         printer_dpi_y = dc.GetDeviceCaps(LOGPIXELSY) or dpi
 
         eff_dpi = min(max(120, int(dpi)), max(printer_dpi_x, printer_dpi_y, 300))
+        mat = fitz.Matrix(eff_dpi / 72.0, eff_dpi / 72.0)
+        cs = fitz.csGRAY if grayscale else fitz.csRGB
 
-        for src, page_sequence in page_sources:
-            if not page_sequence:
-                continue
-            owned_doc = isinstance(src, str)
-            doc = fitz.open(src) if owned_doc else src
+        real_dc = _is_real_gdi_dc(hdc)
+        use_jpeg_gdi = bool(real_dc and _dc_supports_jpeg(int(hdc)))
+        use_gray8_gdi = bool(real_dc and (not use_jpeg_gdi) and grayscale)
+
+        def _render_one(doc_obj: fitz.Document, p_idx: int) -> tuple[tuple[Any, ...], tuple[int, int, int, int], int]:
+            pix = doc_obj[p_idx].get_pixmap(matrix=mat, colorspace=cs, alpha=False)
+            w, h = pix.width, pix.height
+            rotate_90 = (w > h) != (printable_w > printable_h)
+            eff_w, eff_h = (h, w) if rotate_90 else (w, h)
+            ratio = min(printable_w / max(eff_w, 1), printable_h / max(eff_h, 1))
+            dst_w = int(round(eff_w * ratio))
+            dst_h = int(round(eff_h * ratio))
+            x0 = (printable_w - dst_w) // 2
+            y0 = (printable_h - dst_h) // 2
+            draw_rect = (x0, y0, x0 + dst_w, y0 + dst_h)
+
+            if use_jpeg_gdi:
+                pil_img = Image.frombuffer("L" if grayscale else "RGB", (w, h), pix.samples, "raw", "L" if grayscale else "RGB", 0, 1)
+                if rotate_90:
+                    pil_img = pil_img.transpose(Image.Transpose.ROTATE_90)
+                if grayscale:
+                    # Windows BI_JPEG requires 3-component JFIF (1-component L JPEG renders inverted on PSCRIPT5)
+                    pil_img = pil_img.convert("RGB")
+                jbytes = pil_img.tobytes("jpeg", "RGB", 84)
+                return ("jpeg", pil_img.width, pil_img.height, jbytes), draw_rect, len(jbytes)
+
+            if use_gray8_gdi:
+                im_g = Image.frombuffer("L", (w, h), pix.samples, "raw", "L", 0, 1)
+                if rotate_90:
+                    im_g = im_g.transpose(Image.Transpose.ROTATE_90)
+                bbox = ImageOps.invert(im_g).getbbox()
+                if bbox is None:
+                    return ("blank",), draw_rect, 0
+                bx0, by0, bx1, by1 = bbox
+                cw, ch = bx1 - bx0, by1 - by0
+                # Auto-detect pure B&W text/line pages (no gray shading/photos) -> 1-bit DIB (4x faster & laser-crisp on RICOH)
+                hist = im_g.histogram()
+                tot_px = max(1, eff_w * eff_h)
+                mid_band = hist[30:242]
+                is_pure_bilevel = (sum(mid_band) < int(tot_px * 0.03)) and (max(mid_band) < int(tot_px * 0.004))
+                if is_pure_bilevel and eff_w >= 32:
+                    rem32 = cw & 31
+                    if rem32:
+                        pad32 = 32 - rem32
+                        add_r = min(pad32, eff_w - bx1)
+                        bx1 += add_r
+                        rem32_2 = pad32 - add_r
+                        if rem32_2:
+                            bx0 = max(0, bx0 - rem32_2)
+                        cw = bx1 - bx0
+                    if cw >= 32 and (cw & 31) == 0:
+                        c1 = im_g.crop((bx0, by0, bx1, by1)).point(_LUT_1BIT, "1")
+                        raw1 = c1.tobytes()
+                        sx = dst_w / max(eff_w, 1)
+                        sy = dst_h / max(eff_h, 1)
+                        dx0 = x0 + int(round(bx0 * sx))
+                        dy0 = y0 + int(round(by0 * sy))
+                        dx1 = max(dx0 + 1, x0 + int(round(bx1 * sx)))
+                        dy1 = max(dy0 + 1, y0 + int(round(by1 * sy)))
+                        return ("mono1", cw, ch, raw1), (dx0, dy0, dx1, dy1), len(raw1)
+                # Align crop width to 4-byte DIB row stride so _pad_gray8_rows becomes a zero-copy no-op
+                rem = cw & 3
+                if rem and eff_w >= 4:
+                    pad_w = 4 - rem
+                    add_r = min(pad_w, eff_w - bx1)
+                    bx1 += add_r
+                    rem2 = pad_w - add_r
+                    if rem2:
+                        bx0 = max(0, bx0 - rem2)
+                    cw = bx1 - bx0
+                if (cw * ch) < int(eff_w * eff_h * 0.92):
+                    crop_im = im_g.crop((bx0, by0, bx1, by1))
+                    padded = _pad_gray8_rows(crop_im.tobytes(), cw, ch)
+                    sx = dst_w / max(eff_w, 1)
+                    sy = dst_h / max(eff_h, 1)
+                    dx0 = x0 + int(round(bx0 * sx))
+                    dy0 = y0 + int(round(by0 * sy))
+                    dx1 = max(dx0 + 1, x0 + int(round(bx1 * sx)))
+                    dy1 = max(dy0 + 1, y0 + int(round(by1 * sy)))
+                    return ("gray8", cw, ch, padded), (dx0, dy0, dx1, dy1), len(padded)
+                raw_g = im_g.tobytes() if rotate_90 else pix.samples
+                padded = _pad_gray8_rows(raw_g, eff_w, eff_h)
+                return ("gray8", eff_w, eff_h, padded), draw_rect, len(padded)
+
+            pil_img = Image.frombuffer("L" if grayscale else "RGB", (w, h), pix.samples, "raw", "L" if grayscale else "RGB", 0, 1)
+            if rotate_90:
+                pil_img = pil_img.transpose(Image.Transpose.ROTATE_90)
+            if grayscale:
+                pil_img = pil_img.convert("RGB")
+            est_bytes = int(pil_img.width) * int(pil_img.height) * 3
+            return ("dib", ImageWin.Dib(pil_img)), draw_rect, est_bytes
+
+        flat_items: list[tuple[int, int | None]] = []
+        for s_idx, (_src, seq) in enumerate(page_sources):
+            for p_idx in seq:
+                flat_items.append((s_idx, p_idx))
+
+        total_flat = len(flat_items)
+        prog_tot = progress_total or total_flat
+        non_none_keys = [it for it in flat_items if it[1] is not None]
+        has_repeats = len(set(non_none_keys)) < len(non_none_keys)
+        all_paths = all(isinstance(src, str) for src, _ in page_sources)
+        # Single producer thread keeps PyMuPDF 100% single-threaded and avoids Pillow GIL contention
+        # while overlapping page rendering cleanly with Win32 GDI StretchDIBits/EndPage on the main thread.
+        use_async_producer = bool(real_dc and all_paths and len(non_none_keys) >= 3)
+
+        if use_async_producer:
+            src_paths = [str(src) for src, _ in page_sources]
+            q: queue.Queue = queue.Queue(maxsize=4)
+            stop_prod = threading.Event()
+
+            def _producer() -> None:
+                open_docs: OrderedDict[int, fitz.Document] = OrderedDict()
+                max_cache_bytes = 160 * 1024 * 1024
+                page_cache: dict[tuple[int, int], tuple[tuple[Any, ...], tuple[int, int, int, int]]] = {}
+                cached_bytes = 0
+                try:
+                    for seq_i, (s_i, p_i) in enumerate(flat_items):
+                        if stop_prod.is_set() or (cancel_event and cancel_event.is_set()):
+                            return
+                        if p_i is None:
+                            item_out = ("page", seq_i, None, None)
+                        else:
+                            ckey = (s_i, p_i)
+                            hit_pl = page_cache.get(ckey)
+                            if hit_pl is not None:
+                                payload, draw_rect = hit_pl
+                            else:
+                                tdoc = open_docs.get(s_i)
+                                if tdoc is None:
+                                    if len(open_docs) >= 4:
+                                        _, old_d = open_docs.popitem(last=False)
+                                        try:
+                                            old_d.close()
+                                        except Exception:
+                                            pass
+                                    tdoc = fitz.open(src_paths[s_i])
+                                    open_docs[s_i] = tdoc
+                                else:
+                                    open_docs.move_to_end(s_i)
+                                payload, draw_rect, est_b = _render_one(tdoc, p_i)
+                                if has_repeats and (cached_bytes + est_b) <= max_cache_bytes:
+                                    page_cache[ckey] = (payload, draw_rect)
+                                    cached_bytes += est_b
+                            item_out = ("page", seq_i, payload, draw_rect)
+                        while not stop_prod.is_set():
+                            try:
+                                q.put(item_out, timeout=0.05)
+                                break
+                            except queue.Full:
+                                if cancel_event and cancel_event.is_set():
+                                    return
+                except BaseException as exc:
+                    while not stop_prod.is_set():
+                        try:
+                            q.put(("error", -1, exc, None), timeout=0.05)
+                            break
+                        except queue.Full:
+                            break
+                finally:
+                    for tdoc in open_docs.values():
+                        try:
+                            tdoc.close()
+                        except Exception:
+                            pass
+
+            prod_thread = threading.Thread(target=_producer, name="BP_RenderProducer", daemon=True)
+            prod_thread.start()
             try:
-                for p_idx in page_sequence:
+                for seq_i in range(total_flat):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("Print job cancelled by user")
+                    while True:
+                        if cancel_event and cancel_event.is_set():
+                            raise InterruptedError("Print job cancelled by user")
+                        try:
+                            tag, _idx, payload, draw_rect = q.get(timeout=0.05)
+                            break
+                        except queue.Empty:
+                            if not prod_thread.is_alive():
+                                raise InterruptedError("Print render worker stopped")
+                    if tag == "error":
+                        raise payload
+                    if payload is None:
+                        dc.StartPage()
+                        dc.EndPage()
+                    else:
+                        dc.StartPage()
+                        try:
+                            _draw_page_payload_to_dc(dc, payload, draw_rect)
+                        finally:
+                            dc.EndPage()
+                    if on_progress is not None:
+                        on_progress(progress_offset + seq_i + 1, prog_tot)
+            finally:
+                stop_prod.set()
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
+                prod_thread.join(timeout=2.0)
+        else:
+            max_cache_bytes = 160 * 1024 * 1024
+            page_cache_s: dict[tuple[int, int], tuple[tuple[Any, ...], tuple[int, int, int, int]]] = {}
+            cached_bytes = 0
+            open_docs_s: OrderedDict[int, tuple[fitz.Document, bool]] = OrderedDict()
+
+            def _get_doc(s_idx: int) -> fitz.Document:
+                hit = open_docs_s.get(s_idx)
+                if hit is not None:
+                    open_docs_s.move_to_end(s_idx)
+                    return hit[0]
+                if len(open_docs_s) >= 4:
+                    _, (old_d, old_owned) = open_docs_s.popitem(last=False)
+                    if old_owned:
+                        try:
+                            old_d.close()
+                        except Exception:
+                            pass
+                src = page_sources[s_idx][0]
+                owned = isinstance(src, str)
+                d_obj = fitz.open(src) if owned else src
+                open_docs_s[s_idx] = (d_obj, owned)
+                return d_obj
+
+            try:
+                for seq_i, (s_i, p_i) in enumerate(flat_items):
                     if cancel_event and cancel_event.is_set():
                         raise InterruptedError("Print job cancelled by user")
 
-                    if p_idx is None:
-                        # Blank back-side separator so the next file/copy starts on a fresh front sheet in duplex
+                    if p_i is None:
                         dc.StartPage()
                         dc.EndPage()
-                        continue
-
-                    page = doc[p_idx]
-                    scale = eff_dpi / 72.0
-                    mat = fitz.Matrix(scale, scale)
-                    cs = fitz.csGRAY if grayscale else fitz.csRGB
-                    pix = page.get_pixmap(matrix=mat, colorspace=cs, alpha=False)
-
-                    if grayscale:
-                        img = Image.frombytes("L", (pix.width, pix.height), pix.samples).convert("RGB")
                     else:
-                        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                        ckey = (s_i, p_i)
+                        hit_pl = page_cache_s.get(ckey)
+                        if hit_pl is not None:
+                            payload, draw_rect = hit_pl
+                        else:
+                            payload, draw_rect, est_b = _render_one(_get_doc(s_i), p_i)
+                            if has_repeats and (cached_bytes + est_b) <= max_cache_bytes:
+                                page_cache_s[ckey] = (payload, draw_rect)
+                                cached_bytes += est_b
+                        dc.StartPage()
+                        try:
+                            _draw_page_payload_to_dc(dc, payload, draw_rect)
+                        finally:
+                            dc.EndPage()
 
-                    if (img.width > img.height) != (printable_w > printable_h):
-                        img = img.rotate(90, expand=True)
-
-                    ratio = min(printable_w / max(img.width, 1), printable_h / max(img.height, 1))
-                    dst_w = int(round(img.width * ratio))
-                    dst_h = int(round(img.height * ratio))
-                    x0 = (printable_w - dst_w) // 2
-                    y0 = (printable_h - dst_h) // 2
-
-                    dc.StartPage()
-                    dib = ImageWin.Dib(img)
-                    dib.draw(dc.GetHandleOutput(), (x0, y0, x0 + dst_w, y0 + dst_h))
-                    dc.EndPage()
+                    if on_progress is not None:
+                        on_progress(progress_offset + seq_i + 1, prog_tot)
             finally:
-                if owned_doc:
-                    doc.close()
+                for old_d, old_owned in open_docs_s.values():
+                    if old_owned:
+                        try:
+                            old_d.close()
+                        except Exception:
+                            pass
 
         dc.EndDoc()
         started_doc = False
@@ -1361,6 +1773,21 @@ def _send_pages_to_gdi(
     )
 
 
+def _stream_prn_into_handle(
+    h_printer: Any,
+    prn_path: str,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    with open(prn_path, "rb") as fh:
+        while True:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Print job cancelled by user")
+            chunk = fh.read(262144)
+            if not chunk:
+                break
+            win32print.WritePrinter(h_printer, chunk)
+
+
 def _spool_raw_files_as_single_job(
     printer_name: str,
     prn_files: list[str],
@@ -1381,14 +1808,7 @@ def _spool_raw_files_as_single_job(
         win32print.StartPagePrinter(h)
         page_started = True
         for prn_path in prn_files:
-            with open(prn_path, "rb") as fh:
-                while True:
-                    if cancel_event and cancel_event.is_set():
-                        raise InterruptedError("Print job cancelled by user")
-                    chunk = fh.read(262144)  # 256 KB chunks -> minimal RAM even for large image batches
-                    if not chunk:
-                        break
-                    win32print.WritePrinter(h, chunk)
+            _stream_prn_into_handle(h, prn_path, cancel_event=cancel_event)
         win32print.EndPagePrinter(h)
         page_started = False
         win32print.EndDocPrinter(h)
@@ -1452,6 +1872,8 @@ def _build_entry_segments(
     printer_name: str,
     caps: dict[str, Any],
     output_file: str | None = None,
+    allow_hw_copies_plain: bool = False,
+    isolate_hw_copies_plain: bool = False,
 ) -> list[dict[str, Any]]:
     """Build 1 or more hardware-faithful print segments for a single prepared PDF entry."""
     pdf_path = str(entry["pdf_path"])
@@ -1459,15 +1881,24 @@ def _build_entry_segments(
     job_title = str(entry.get("job_title") or os.path.basename(pdf_path))
     base_dm_override = entry.get("base_dm_override")
 
-    doc = fitz.open(pdf_path)
-    try:
-        if doc.page_count == 0:
+    explicit_indices = entry.get("page_indices")
+    explicit_first_land = entry.get("first_landscape")
+    if explicit_indices is not None and explicit_first_land is not None:
+        base_pages: list[int | None] = list(explicit_indices)
+        if not base_pages:
             raise ValueError(f"Prepared PDF '{job_title}' has 0 pages")
-        page_count = doc.page_count
-        first_rect = doc[0].rect
-        first_landscape = first_rect.width > first_rect.height
-    finally:
-        doc.close()
+        first_landscape = bool(explicit_first_land)
+    else:
+        doc = fitz.open(pdf_path)
+        try:
+            if doc.page_count == 0:
+                raise ValueError(f"Prepared PDF '{job_title}' has 0 pages")
+            base_pages = list(explicit_indices) if explicit_indices is not None else list(range(doc.page_count))
+            first_idx = next((p for p in base_pages if p is not None), 0)
+            first_rect = doc[first_idx].rect
+            first_landscape = first_rect.width > first_rect.height
+        finally:
+            doc.close()
 
     copies = max(1, int(eff.get("copies", 1) or 1))
     collation = str(eff.get("collation", "sets") or "sets").lower()
@@ -1475,15 +1906,12 @@ def _build_entry_segments(
     staple = str(eff.get("staple", "none") or "none").lower()
     orient = str(eff.get("orientation", "auto") or "auto").lower()
     dpi = int(eff.get("print_dpi", 300) or 300)
-    grayscale = str(eff.get("color_mode", "auto") or "auto").lower() == "bw"
+    grayscale = (str(eff.get("color_mode", "auto") or "auto").lower() == "bw") or (not caps.get("color_supported", True))
 
     use_manual_duplex = two_sided == "manual" or (
         two_sided in ("long_edge", "short_edge") and not caps.get("duplex_supported", False)
     )
 
-    # For 1-sided Auto-Orientation without stapling, normalize DEVMODE orientation to portrait because
-    # _send_page_sources_to_gdi auto-rotates landscape images/pages 90 deg to fit the printable area.
-    # This lets mixed portrait + landscape photos/files share ONE continuous print stream!
     dm_first_landscape = first_landscape
     if orient == "auto" and two_sided == "one_sided" and staple == "none":
         dm_first_landscape = False
@@ -1499,7 +1927,6 @@ def _build_entry_segments(
     if not output_file:
         _log_print_devmode_debug(printer_name, job_title, eff, raw_dm, caps, has_item_dm=bool(base_dm_override))
 
-    # If app color_mode == "auto" and the printer's own synced driver is set to Monochrome/Grayscale, render grayscale too!
     if not grayscale and str(eff.get("color_mode", "auto") or "auto").lower() == "auto" and raw_dm and len(raw_dm) >= 94:
         try:
             dm_f = struct.unpack_from("<I", raw_dm, 72)[0]
@@ -1509,10 +1936,9 @@ def _build_entry_segments(
         except Exception:
             pass
 
-    devmode = _configure_fallback_devmode(printer_name, eff, caps, dm_first_landscape, force_simplex=use_manual_duplex)
+    devmode = None if raw_dm else _configure_fallback_devmode(printer_name, eff, caps, dm_first_landscape, force_simplex=use_manual_duplex)
     has_finishing = _has_finishing_boundary(printer_name, eff, raw_dm, caps)
 
-    # Detect effective duplex (either from app setting OR from per-file/driver DEVMODE)
     eff_duplex = (two_sided in ("long_edge", "short_edge")) and not use_manual_duplex
     if not eff_duplex and not use_manual_duplex and raw_dm:
         try:
@@ -1522,24 +1948,27 @@ def _build_entry_segments(
         except Exception:
             pass
 
-    base_pages: list[int | None] = list(range(page_count))
+    dc_max_copies = max(1, int(caps.get("max_copies", 1) or 1))
+    # Both Canon Fiery & RICOH PCL6 natively honor hardware copies + collated sets + stapling in 1 pass;
+    # uncollated ("pages") stays software-expanded because drivers override DMCOLLATE_FALSE with private Collate=On.
+    can_hw_copies = bool(copies > 1 and collation != "pages" and not use_manual_duplex and dc_max_copies >= copies)
 
     # Isolated finishing (Staple / Punch / Fold / Booklet): each file/copy stays on its own boundary
-    # so the finisher NEVER staples two different files or two copies together!
     if has_finishing and not use_manual_duplex:
-        # Canon Fiery PS natively honors /NumCopies + EFSort Collate + EFStapler in 1 Fiery job per file!
-        if is_fiery_ps_printer(printer_name, caps) and copies > 1 and collation != "pages":
+        if can_hw_copies:
             raw_dm_copies = build_synced_devmode_bytes(
                 printer_name,
                 eff,
                 caps,
                 first_page_landscape=dm_first_landscape,
                 force_simplex=use_manual_duplex,
-                for_dialog_copies=copies,
+                hardware_copies=copies,
                 base_dm_override=base_dm_override,
             )
-            devmode_copies = _configure_fallback_devmode(printer_name, eff, caps, dm_first_landscape, force_simplex=use_manual_duplex)
-            devmode_copies.Copies = max(1, min(999, int(copies)))
+            devmode_copies = None
+            if not raw_dm_copies:
+                devmode_copies = _configure_fallback_devmode(printer_name, eff, caps, dm_first_landscape, force_simplex=use_manual_duplex)
+                devmode_copies.Copies = max(1, min(999, int(copies)))
             return [{
                 "page_sources": [(pdf_path, list(base_pages))],
                 "page_count_emitted": len(base_pages),
@@ -1571,7 +2000,36 @@ def _build_entry_segments(
             })
         return segs
 
-    # Non-finishing page sequence (with clean blank back-page padding between collated duplex copies if odd pages)
+    # Non-finishing fast hardware copies (single-file batch on any printer, or multi-file batch on RAW PJL printer like RICOH)
+    if can_hw_copies and allow_hw_copies_plain:
+        raw_dm_copies = build_synced_devmode_bytes(
+            printer_name,
+            eff,
+            caps,
+            first_page_landscape=dm_first_landscape,
+            force_simplex=use_manual_duplex,
+            hardware_copies=copies,
+            base_dm_override=base_dm_override,
+        )
+        devmode_copies = None
+        if not raw_dm_copies:
+            devmode_copies = _configure_fallback_devmode(printer_name, eff, caps, dm_first_landscape, force_simplex=use_manual_duplex)
+            devmode_copies.Copies = max(1, min(999, int(copies)))
+        return [{
+            "page_sources": [(pdf_path, list(base_pages))],
+            "page_count_emitted": len(base_pages),
+            "job_title": job_title,
+            "raw_dm": raw_dm_copies,
+            "devmode": devmode_copies,
+            "dpi": dpi,
+            "grayscale": grayscale,
+            "is_duplex": eff_duplex,
+            "isolated": isolate_hw_copies_plain,
+            "manual_duplex": False,
+            "merge_key": None if isolate_hw_copies_plain else ((raw_dm_copies, grayscale, dpi, eff_duplex) if raw_dm_copies else None),
+        }]
+
+    # Non-finishing software sequence (with clean blank back-page padding between collated duplex copies if odd pages)
     if collation == "pages" and not use_manual_duplex and not eff_duplex:
         full_seq: list[int | None] = []
         for p in base_pages:
@@ -1629,7 +2087,6 @@ def _coalesce_batch_segments(raw_segments: list[dict[str, Any]]) -> list[dict[st
         ):
             prev = merged[-1]
             if prev["is_duplex"] and (prev["page_count_emitted"] % 2 == 1):
-                # Pad the last source with 1 blank back-side so the next file starts on a clean front sheet
                 last_src, last_seq = prev["page_sources"][-1]
                 last_seq.append(None)
                 prev["page_count_emitted"] += 1
@@ -1659,26 +2116,44 @@ def print_batch_to_windows_printer(
     cancel_event: threading.Event | None = None,
     manual_duplex_prompt: Callable[[str], bool] | None = None,
     output_file: str | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+    caps_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Print multiple prepared PDFs/images to `printer_name` inside ONE SINGLE Windows Spooler Job while
     keeping per-file boundaries intact (stapling, punch, fold, tray, cardstock, duplex, color, copies):
     - Identical unstapled consecutive files/images merge into 1 continuous GDI stream (max printer speed!).
     - Stapled/finished or different-setting files each get their own isolated driver-rendered sub-document
-      (@PJL JOB..EOJ on RICOH / %%EOF+EOT on Canon Fiery) transmitted inside ONE SINGLE RAW Spooler Job."""
+      (@PJL JOB..EOJ on RICOH) streamed immediately into ONE SINGLE RAW Spooler Job."""
     if not entries:
         return {"ok": True, "spool_jobs": 0, "segments": 0, "mode": "empty"}
 
-    caps = get_printer_capabilities(printer_name, include_pt=True)
+    caps = caps_override if caps_override is not None else get_printer_capabilities(printer_name, include_pt=True)
+    is_fiery = is_fiery_ps_printer(printer_name, caps)
+    supports_raw_multi = (not is_fiery) and _supports_raw_multi_doc_spool(printer_name, caps)
+    single_entry = len(entries) == 1
+    allow_hw_plain = single_entry or supports_raw_multi
+    isolate_hw_plain = not single_entry
+
     raw_segments: list[dict[str, Any]] = []
     for entry in entries:
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Print job cancelled by user")
-        raw_segments.extend(_build_entry_segments(entry, printer_name, caps, output_file=output_file))
+        raw_segments.extend(
+            _build_entry_segments(
+                entry,
+                printer_name,
+                caps,
+                output_file=output_file,
+                allow_hw_copies_plain=allow_hw_plain,
+                isolate_hw_copies_plain=isolate_hw_plain,
+            )
+        )
 
     segments = _coalesce_batch_segments(raw_segments)
     has_manual = any(s["manual_duplex"] for s in segments)
+    total_emitted = sum(int(s.get("page_count_emitted", 0)) for s in segments)
 
-    # Case 1: Entire batch collapsed into ONE continuous segment (e.g. 20 images or 10 A4 files with same settings)
+    # Case 1: Entire batch collapsed into ONE continuous segment (e.g. 1,000-page PDF, 200 images, or 10 A4 files)
     if len(segments) == 1 and not has_manual:
         seg = segments[0]
         _send_page_sources_to_gdi(
@@ -1691,52 +2166,113 @@ def print_batch_to_windows_printer(
             cancel_event=cancel_event,
             output_file=output_file,
             raw_devmode_bytes=seg["raw_dm"],
+            on_progress=on_progress,
+            progress_offset=0,
+            progress_total=total_emitted,
         )
         return {"ok": True, "spool_jobs": 1, "segments": 1, "mode": "single_gdi"}
 
-    # Case 2: Multiple distinct segments (e.g. stapled files + different trays/duplex/cardstock)
-    # Render each segment through the real printer driver to temp .prn, then stream ALL in ONE RAW Spooler Job
-    # ONLY on PJL-capable drivers (like RICOH PCL6). Canon Fiery PS emits pure %!PS-Adobe-3.0 with ZERO @PJL/UEL
-    # job boundaries, so Fiery RIP merges concatenated RAW streams into 1 job (stapling all files together or
-    # dropping stapling); Canon Fiery therefore sends each isolated segment as its own clean GDI job!
-    is_fiery = is_fiery_ps_printer(printer_name, caps)
-    can_raw = (not is_fiery) and (bool(output_file) or (not has_manual and _supports_raw_multi_doc_spool(printer_name, caps)))
-    if can_raw and not has_manual:
+    # Case 2: Multiple distinct segments on PJL-capable RAW printers (RICOH PCL6) — stream each segment into
+    # ONE open RAW Spooler Job immediately as it renders so Segment 0 starts printing without waiting for Segment N!
+    can_raw = supports_raw_multi and (not has_manual)
+    if can_raw:
         with tempfile.TemporaryDirectory(prefix="bp_raw_seg_") as seg_td:
-            prn_files: list[str] = []
-            for idx, seg in enumerate(segments):
-                if cancel_event and cancel_event.is_set():
-                    raise InterruptedError("Print job cancelled by user")
-                seg_prn = os.path.join(seg_td, f"seg_{idx:04d}.prn")
-                _send_page_sources_to_gdi(
-                    seg["page_sources"],
-                    printer_name,
-                    seg["devmode"],
-                    seg["job_title"],
-                    dpi=seg["dpi"],
-                    grayscale=seg["grayscale"],
-                    cancel_event=cancel_event,
-                    output_file=seg_prn,
-                    raw_devmode_bytes=seg["raw_dm"],
-                )
-                if os.path.isfile(seg_prn) and os.path.getsize(seg_prn) > 0:
-                    prn_files.append(seg_prn)
-
             if output_file:
+                sent_offset = 0
                 with open(output_file, "wb") as out_fh:
-                    for prn_path in prn_files:
-                        with open(prn_path, "rb") as in_fh:
-                            while True:
-                                chunk = in_fh.read(262144)
-                                if not chunk:
-                                    break
-                                out_fh.write(chunk)
+                    for idx, seg in enumerate(segments):
+                        if cancel_event and cancel_event.is_set():
+                            raise InterruptedError("Print job cancelled by user")
+                        seg_prn = os.path.join(seg_td, f"seg_{idx:04d}.prn")
+                        _send_page_sources_to_gdi(
+                            seg["page_sources"],
+                            printer_name,
+                            seg["devmode"],
+                            seg["job_title"],
+                            dpi=seg["dpi"],
+                            grayscale=seg["grayscale"],
+                            cancel_event=cancel_event,
+                            output_file=seg_prn,
+                            raw_devmode_bytes=seg["raw_dm"],
+                            on_progress=on_progress,
+                            progress_offset=sent_offset,
+                            progress_total=total_emitted,
+                        )
+                        sent_offset += int(seg.get("page_count_emitted", 0))
+                        if os.path.isfile(seg_prn) and os.path.getsize(seg_prn) > 0:
+                            with open(seg_prn, "rb") as in_fh:
+                                while True:
+                                    chunk = in_fh.read(262144)
+                                    if not chunk:
+                                        break
+                                    out_fh.write(chunk)
+                        try:
+                            if os.path.isfile(seg_prn):
+                                os.remove(seg_prn)
+                        except OSError:
+                            pass
             else:
-                _spool_raw_files_as_single_job(printer_name, prn_files, batch_title, cancel_event=cancel_event)
+                h = win32print.OpenPrinter(printer_name)
+                doc_started = False
+                page_started = False
+                sent_offset = 0
+                try:
+                    win32print.StartDocPrinter(h, 1, (batch_title, None, "RAW"))
+                    doc_started = True
+                    win32print.StartPagePrinter(h)
+                    page_started = True
+                    for idx, seg in enumerate(segments):
+                        if cancel_event and cancel_event.is_set():
+                            raise InterruptedError("Print job cancelled by user")
+                        seg_prn = os.path.join(seg_td, f"seg_{idx:04d}.prn")
+                        _send_page_sources_to_gdi(
+                            seg["page_sources"],
+                            printer_name,
+                            seg["devmode"],
+                            seg["job_title"],
+                            dpi=seg["dpi"],
+                            grayscale=seg["grayscale"],
+                            cancel_event=cancel_event,
+                            output_file=seg_prn,
+                            raw_devmode_bytes=seg["raw_dm"],
+                            on_progress=on_progress,
+                            progress_offset=sent_offset,
+                            progress_total=total_emitted,
+                        )
+                        sent_offset += int(seg.get("page_count_emitted", 0))
+                        if os.path.isfile(seg_prn) and os.path.getsize(seg_prn) > 0:
+                            _stream_prn_into_handle(h, seg_prn, cancel_event=cancel_event)
+                        try:
+                            if os.path.isfile(seg_prn):
+                                os.remove(seg_prn)
+                        except OSError:
+                            pass
+                    win32print.EndPagePrinter(h)
+                    page_started = False
+                    win32print.EndDocPrinter(h)
+                    doc_started = False
+                except Exception:
+                    if page_started:
+                        try:
+                            win32print.EndPagePrinter(h)
+                        except Exception:
+                            pass
+                    if doc_started:
+                        try:
+                            win32print.AbortPrinter(h)
+                        except Exception:
+                            pass
+                    raise
+                finally:
+                    try:
+                        win32print.ClosePrinter(h)
+                    except Exception:
+                        pass
         return {"ok": True, "spool_jobs": 1, "segments": len(segments), "mode": "single_raw_multi_seg"}
 
     # Case 3: Isolated GDI jobs (Canon Fiery multi-segment finishing/media, virtual non-RAW printers, or Manual Duplex)
     jobs_sent = 0
+    sent_offset = 0
     for idx, seg in enumerate(segments):
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Print job cancelled by user")
@@ -1752,7 +2288,9 @@ def print_batch_to_windows_printer(
                 [(src, fronts)], printer_name, seg["devmode"], f"{seg['job_title']} (Front sides)",
                 dpi=seg["dpi"], grayscale=seg["grayscale"], cancel_event=cancel_event,
                 output_file=seg_out, raw_devmode_bytes=seg["raw_dm"],
+                on_progress=on_progress, progress_offset=sent_offset, progress_total=total_emitted,
             )
+            sent_offset += len(fronts)
             jobs_sent += 1
             if backs:
                 proceed = True
@@ -1767,14 +2305,18 @@ def print_batch_to_windows_printer(
                     [(src, backs)], printer_name, seg["devmode"], f"{seg['job_title']} (Back sides)",
                     dpi=seg["dpi"], grayscale=seg["grayscale"], cancel_event=cancel_event,
                     output_file=seg_out, raw_devmode_bytes=seg["raw_dm"],
+                    on_progress=on_progress, progress_offset=sent_offset, progress_total=total_emitted,
                 )
+                sent_offset += len(backs)
                 jobs_sent += 1
         else:
             _send_page_sources_to_gdi(
                 seg["page_sources"], printer_name, seg["devmode"], seg["job_title"],
                 dpi=seg["dpi"], grayscale=seg["grayscale"], cancel_event=cancel_event,
                 output_file=seg_out, raw_devmode_bytes=seg["raw_dm"],
+                on_progress=on_progress, progress_offset=sent_offset, progress_total=total_emitted,
             )
+            sent_offset += int(seg.get("page_count_emitted", 0))
             jobs_sent += 1
     return {
         "ok": True,

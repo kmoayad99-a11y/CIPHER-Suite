@@ -134,13 +134,33 @@ def _render_html_to_pdf(html_text: str, out_pdf: str, temp_dir: str) -> str:
 
 def _convert_image_to_pdf(path: str, out_pdf: str) -> str:
     doc = fitz.open()
+    ext = get_extension(path)
     try:
         with Image.open(path) as img:
             is_multi = getattr(img, "n_frames", 1) > 1
+            # Zero-reencode fast path for standard single-frame RGB/L JPEGs with upright EXIF
+            if not is_multi and ext in (".jpg", ".jpeg") and img.mode in ("RGB", "L"):
+                try:
+                    exif_orient = int(img.getexif().get(274, 1) or 1)
+                except Exception:
+                    exif_orient = 1
+                if exif_orient == 1:
+                    w, h = img.size
+                    dpi_info = img.info.get("dpi")
+                    if isinstance(dpi_info, tuple) and len(dpi_info) == 2 and dpi_info[0] > 10 and dpi_info[1] > 10:
+                        dpi_x, dpi_y = float(dpi_info[0]), float(dpi_info[1])
+                    else:
+                        dpi_x, dpi_y = 150.0, 150.0
+                    pt_w = max(72.0, (w / dpi_x) * 72.0)
+                    pt_h = max(72.0, (h / dpi_y) * 72.0)
+                    page = doc.new_page(width=pt_w, height=pt_h)
+                    page.insert_image(fitz.Rect(0, 0, pt_w, pt_h), filename=path)
+                    doc.save(out_pdf, deflate=False)
+                    return out_pdf
+
             frames = ImageSequence.Iterator(img) if is_multi else [ImageOps.exif_transpose(img)]
-            frame_idx = 0
+            use_jpeg_enc = (not is_multi) and ext in (".jpg", ".jpeg", ".webp")
             for frame in frames:
-                frame_idx += 1
                 rgb = frame.convert("RGB")
                 w, h = rgb.size
                 dpi_info = frame.info.get("dpi")
@@ -148,16 +168,18 @@ def _convert_image_to_pdf(path: str, out_pdf: str) -> str:
                     dpi_x, dpi_y = float(dpi_info[0]), float(dpi_info[1])
                 else:
                     dpi_x, dpi_y = 150.0, 150.0
-                # Convert pixel dimensions to points (72 pt/in), clamped sensibly to A4 bounds if huge
                 pt_w = max(72.0, (w / dpi_x) * 72.0)
                 pt_h = max(72.0, (h / dpi_y) * 72.0)
                 buf = io.BytesIO()
-                rgb.save(buf, format="PNG")
+                if use_jpeg_enc:
+                    rgb.save(buf, format="JPEG", quality=94)
+                else:
+                    rgb.save(buf, format="PNG", compress_level=1)
                 page = doc.new_page(width=pt_w, height=pt_h)
                 page.insert_image(fitz.Rect(0, 0, pt_w, pt_h), stream=buf.getvalue())
         if doc.page_count == 0:
             raise ConversionError("Image contains no readable frames")
-        doc.save(out_pdf)
+        doc.save(out_pdf, deflate=False)
         return out_pdf
     except ConversionError:
         raise

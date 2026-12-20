@@ -56,6 +56,7 @@ from engine.processor import (
     generate_test_page_pdf,
     merge_pdfs_to_file,
     prepare_printable_pdf,
+    prepare_printable_source,
     render_composer_source_thumb,
     render_single_preview_sheet,
     resolve_effective_settings,
@@ -1869,7 +1870,19 @@ class BatchPrintAPI:
                 prepared_cache: dict[str, dict[str, Any]] = {}
                 printer_order: list[str] = []
                 printer_groups: dict[str, list[dict[str, Any]]] = {}
+                caps_cache: dict[tuple[str, bool], dict[str, Any]] = {}
                 stop_on_err = False
+                last_phase1_emit = 0.0
+
+                def _cached_caps(pname: str, include_pt: bool) -> dict[str, Any]:
+                    ck = (pname, include_pt)
+                    hit = caps_cache.get(ck)
+                    if hit is None:
+                        if not include_pt and (pname, True) in caps_cache:
+                            return caps_cache[(pname, True)]
+                        hit = get_printer_capabilities(pname, include_pt=include_pt)
+                        caps_cache[ck] = hit
+                    return hit
 
                 for item_idx, item in enumerate(items):
                     self._pause_event.wait()
@@ -1885,11 +1898,8 @@ class BatchPrintAPI:
                     ov_printer = str(ov_dict.get("printer") or "").strip()
                     item_printer = ov_printer if ov_printer else str(eff.get("printer") or default_printer)
                     eff["printer"] = item_printer
-                    # If user explicitly routed a file to a specific printer:
-                    # 1) Never leak an incompatible tray name from the global default printer
-                    # 2) On a COLOR printer without explicit B&W override, keep "auto" (respects driver's Color/Grayscale!)
                     if ov_printer:
-                        p_caps = get_printer_capabilities(item_printer, include_pt=False)
+                        p_caps = _cached_caps(item_printer, include_pt=False)
                         if not str(ov_dict.get("tray") or "").strip():
                             valid_bins = {b["name"].lower() for b in p_caps.get("bins", [])}
                             cur_tray = str(eff.get("tray") or "").strip()
@@ -1899,20 +1909,23 @@ class BatchPrintAPI:
                             if p_caps.get("color_supported", False):
                                 eff["color_mode"] = "auto"
 
-                    self._update_item_status(item_id, "printing", f"Preparing → {item_printer[:18]}")
-                    self._emit("print_progress", {
-                        "current": item_idx + 1,
-                        "total": total_runs,
-                        "file": name,
-                        "printer": item_printer,
-                        "round": 1,
-                        "rounds": repeat_batch,
-                    })
+                    now_ts = time.perf_counter()
+                    if item_idx == 0 or item_idx == len(items) - 1 or (now_ts - last_phase1_emit) >= 0.15:
+                        last_phase1_emit = now_ts
+                        self._update_item_status(item_id, "printing", f"Preparing → {item_printer[:18]}")
+                        self._emit("print_progress", {
+                            "current": item_idx + 1,
+                            "total": total_runs,
+                            "file": name,
+                            "printer": item_printer,
+                            "round": 1,
+                            "rounds": repeat_batch,
+                        })
 
                     try:
                         item_td = os.path.join(batch_td, f"item_{item_idx:04d}")
-                        os.makedirs(item_td, exist_ok=True)
                         if get_format_group(path) == "archive" and settings.get("extract_zip", True):
+                            os.makedirs(item_td, exist_ok=True)
                             sub_files = expand_zip_archive(path, item_td)
                         else:
                             sub_files = [path]
@@ -1926,12 +1939,9 @@ class BatchPrintAPI:
                             dm_entry = self._item_devmodes.get(item_id)
                         item_dm_bytes = dm_entry[1] if (dm_entry and dm_entry[0] == item_printer) else None
 
-                        # When a file has its OWN custom per-file DEVMODE (e.g. Heavy7 Cardstock + Bypass Tray),
-                        # NEVER let inherited global tray/paper/duplex/staple/color (such as Global Drawer 1!)
-                        # leak into and override the file's own DEVMODE! Only explicit per-file overrides apply.
                         print_eff = dict(eff)
                         if item_dm_bytes:
-                            dm_caps = get_printer_capabilities(item_printer, include_pt=True)
+                            dm_caps = _cached_caps(item_printer, include_pt=True)
                             dm_vals = _parse_devmode_to_app_settings(item_printer, item_dm_bytes, dm_caps)
                             for dk in ("tray", "paper_size", "two_sided", "staple", "color_mode"):
                                 if not str(ov_dict.get(dk) or "").strip():
@@ -1946,14 +1956,15 @@ class BatchPrintAPI:
                             sub_path = sub_files[idx_sub]
                             idx_sub += 1
                             sub_td = os.path.join(item_td, f"sub_{idx_sub:04d}")
-                            os.makedirs(sub_td, exist_ok=True)
                             extra_attachments = []
                             cached_pdf = None
-                            if get_format_group(sub_path) in ("word", "excel", "powerpoint"):
+                            sub_group = get_format_group(sub_path)
+                            if sub_group in ("word", "excel", "powerpoint"):
                                 cached_pdf = self._get_cached_pdf_if_ready(sub_path, settings)
                             if cached_pdf:
                                 pdf_src = cached_pdf
                             else:
+                                os.makedirs(sub_td, exist_ok=True)
                                 pdf_src, extra_attachments = convert_to_pdf(
                                     sub_path,
                                     sub_td,
@@ -1966,20 +1977,26 @@ class BatchPrintAPI:
                                 sub_files[idx_sub:idx_sub] = extra_attachments
 
                             prepared_pdf = os.path.join(sub_td, "prepared.pdf")
-                            prep_stats = prepare_printable_pdf(pdf_src, prepared_pdf, print_eff, os.path.basename(sub_path))
-                            logical_pages = prep_stats["logical_pages"]
-                            output_sides = prep_stats["output_sides"]
+                            if not os.path.isdir(sub_td):
+                                os.makedirs(sub_td, exist_ok=True)
+                            prep = prepare_printable_source(pdf_src, prepared_pdf, print_eff, os.path.basename(sub_path))
+                            logical_pages = prep["logical_pages"]
+                            output_sides = prep["output_sides"]
                             sheets_this = (output_sides + 1) // 2 if is_duplex else output_sides
                             item_printed_pages += logical_pages * copies
                             item_printed_sheets += sheets_this * copies
 
-                            sub_entries.append({
-                                "pdf_path": prepared_pdf,
+                            sub_entry: dict[str, Any] = {
+                                "pdf_path": prep["pdf_path"],
                                 "eff": print_eff,
                                 "job_title": os.path.basename(sub_path),
                                 "base_dm_override": item_dm_bytes,
                                 "item_id": item_id,
-                            })
+                            }
+                            if prep["page_indices"] is not None:
+                                sub_entry["page_indices"] = prep["page_indices"]
+                                sub_entry["first_landscape"] = prep["first_landscape"]
+                            sub_entries.append(sub_entry)
 
                         prepared_cache[item_id] = {
                             "item_id": item_id,
@@ -2069,12 +2086,30 @@ class BatchPrintAPI:
                             canon_printed_printers.add(p_name)
                             for rec in unique_recs:
                                 canon_printed_item_ids.add(rec["item_id"])
+
+                        last_page_emit = [0.0]
+
+                        def _on_spool_progress(sent_pg: int, tot_pg: int) -> None:
+                            now_p = time.perf_counter()
+                            if sent_pg == 1 or sent_pg == tot_pg or (now_p - last_page_emit[0]) >= 0.25:
+                                last_page_emit[0] = now_p
+                                self._emit("print_progress", {
+                                    "current": sent_pg,
+                                    "total": max(1, tot_pg),
+                                    "file": f"{batch_title} → {p_name[:22]}",
+                                    "printer": p_name,
+                                    "round": repeat_batch,
+                                    "rounds": repeat_batch,
+                                })
+
                         print_batch_to_windows_printer(
                             spool_entries,
                             p_name,
                             batch_title=batch_title,
                             cancel_event=self._cancel_event,
                             manual_duplex_prompt=self._prompt_manual_duplex,
+                            on_progress=_on_spool_progress,
+                            caps_override=_cached_caps(p_name, include_pt=True),
                         )
                         for _rnd, rec in group_runs:
                             printed_count += 1

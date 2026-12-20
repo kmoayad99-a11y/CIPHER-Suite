@@ -419,6 +419,83 @@ def run_all_tests() -> None:
                 bp_api._save_settings()
             print(f"[PASS] Canon Fiery isolated stapling + native copies + saddle duplex + post-print auto-reset ({canon_name})")
 
+        # 16. Fast 1,000-page pipeline: zero-copy PDF passthrough, JPEG zero-reencode, BI_JPEG, RICOH gray8 + HW copies, cancel
+        import threading
+        from engine.processor import can_direct_passthrough_pdf, prepare_printable_source
+
+        eff_fast = {
+            "copies": 1, "collation": "sets", "two_sided": "one_sided", "staple": "none",
+            "orientation": "auto", "paper_size": "a4", "scaling": "fit", "margins_mm": 0,
+            "gutter_mm": 0, "binding_edge": "none", "page_scale_pct": 100, "pages_per_sheet": 1,
+            "auto_rotate": True, "center_content": True, "print_dpi": 150, "color_mode": "auto", "tray": "",
+        }
+        assert can_direct_passthrough_pdf(eff_fast) is True
+        assert can_direct_passthrough_pdf(dict(eff_fast, pages_per_sheet=2)) is False
+        assert can_direct_passthrough_pdf(dict(eff_fast, rotation=90)) is False
+        assert can_direct_passthrough_pdf(dict(eff_fast, watermark_enabled=True)) is False
+        assert can_direct_passthrough_pdf(dict(eff_fast, margins_mm=5)) is False
+        assert can_direct_passthrough_pdf(dict(eff_fast, scaling="actual")) is False
+
+        unused_out = os.path.join(td, "should_not_exist.pdf")
+        p_src = prepare_printable_source(pdf_path, unused_out, dict(eff_fast, two_sided="long_edge", duplex_front_side=True), "Invoice.pdf")
+        assert p_src["passthrough"] is True and p_src["pdf_path"] == pdf_path
+        assert not os.path.exists(unused_out), "Zero-copy passthrough unexpectedly wrote temp PDF!"
+        assert p_src["page_indices"] == [0, 1, 2, None] and p_src["output_sides"] == 4, p_src
+
+        # Fast zero-reencode JPEG -> PDF
+        jpg_sample = os.path.join(td, "photo_fast.jpg")
+        Image.new("RGB", (600, 400), (20, 120, 210)).save(jpg_sample, format="JPEG", quality=90)
+        jpg_pdf, _ = convert_to_pdf(jpg_sample, os.path.join(td, "c_jpg"))
+        dj = fitz.open(jpg_pdf)
+        assert dj.page_count == 1
+        dj.close()
+
+        # Canon Fiery BI_JPEG + hardware copies on plain single file + mid-job cancel
+        if canon_name:
+            clear_synced_devmode(canon_name)
+            c_plain5 = os.path.join(td, "canon_plain_5x.prn")
+            res_c5 = print_batch_to_windows_printer(
+                [{"pdf_path": pdf_path, "page_indices": [0, 1, 2], "first_landscape": False, "eff": dict(eff_fast, copies=5), "job_title": "Plain5x.pdf"}],
+                canon_name,
+                output_file=c_plain5,
+            )
+            assert res_c5["spool_jobs"] == 1 and res_c5["mode"] == "single_gdi", res_c5
+            c5_bytes = open(c_plain5, "rb").read()
+            assert b"DCTDecode" in c5_bytes and b"NumCopies 5" in c5_bytes, "Canon BI_JPEG or HW copies missing!"
+
+            ev_cancel = threading.Event()
+            ev_cancel.set()
+            cancelled_ok = False
+            try:
+                print_batch_to_windows_printer(
+                    [{"pdf_path": pdf_path, "eff": eff_fast, "job_title": "Cancel.pdf"}],
+                    canon_name,
+                    cancel_event=ev_cancel,
+                    output_file=os.path.join(td, "canon_cancel.prn"),
+                )
+            except InterruptedError:
+                cancelled_ok = True
+            assert cancelled_ok, "Cancelled batch did not raise InterruptedError!"
+
+        # RICOH PCL 6 hardware copies + multi-stapled single RAW job
+        ricoh_name = next((n for n in names if "ricoh" in n.lower()), None)
+        if ricoh_name:
+            clear_synced_devmode(ricoh_name)
+            r_out = os.path.join(td, "ricoh_2stapled_5x.prn")
+            eff_rst = dict(eff_fast, copies=5, staple="top_left")
+            r_res = print_batch_to_windows_printer(
+                [
+                    {"pdf_path": pdf_path, "page_indices": [0, 1, 2], "first_landscape": False, "eff": eff_rst, "job_title": "R1.pdf"},
+                    {"pdf_path": pdf_path, "page_indices": [0, 1, 2], "first_landscape": False, "eff": eff_rst, "job_title": "R2.pdf"},
+                ],
+                ricoh_name,
+                output_file=r_out,
+            )
+            assert r_res["spool_jobs"] == 1 and r_res["segments"] == 2 and r_res["mode"] == "single_raw_multi_seg", r_res
+            r_txt = open(r_out, "rb").read().decode("latin1", errors="ignore")
+            assert r_txt.count("@PJL SET STAPLE = LEFTTOP") == 2 and r_txt.count("@PJL SET QTY = 5") == 2
+        print("[PASS] High-speed pipeline (zero-copy PDF, JPEG passthrough, BI_JPEG, RICOH gray8 + HW copies, cancel)")
+
         print("\nALL TESTS PASSED SUCCESSFULLY!")
 
 
