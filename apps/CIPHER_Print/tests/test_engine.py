@@ -463,6 +463,26 @@ def run_all_tests() -> None:
             c5_bytes = open(c_plain5, "rb").read()
             assert b"DCTDecode" in c5_bytes and b"NumCopies 5" in c5_bytes, "Canon BI_JPEG or HW copies missing!"
 
+            # Giant 100x70cm poster PDF in zero-copy passthrough MUST clamp to A4 300 DPI (~2480x3508), NEVER 97+ MP!
+            poster_pdf = os.path.join(td, "giant_poster.pdf")
+            dp_big = fitz.open()
+            pg_big = dp_big.new_page(width=2834.6, height=1984.3)
+            pg_big.draw_rect(fitz.Rect(100, 100, 2700, 1880), fill=(0.2, 0.5, 0.8))
+            pg_big.insert_text(fitz.Point(200, 500), "Giant 100x70cm Poster", fontsize=120, color=(1, 1, 1))
+            dp_big.save(poster_pdf); dp_big.close()
+            c_poster = os.path.join(td, "canon_poster.prn")
+            print_batch_to_windows_printer(
+                [{"pdf_path": poster_pdf, "page_indices": [0], "first_landscape": True, "eff": dict(eff_fast, print_dpi=300), "job_title": "Poster.pdf"}],
+                canon_name,
+                output_file=c_poster,
+            )
+            poster_txt = open(c_poster, "rb").read().decode("latin1", errors="ignore")
+            import re as _re
+            m_dim = _re.search(r":\s*(\d+)\s+(\d+)\s+24\s+\d+\s+\d+\s+-?\d+\s+-?\d+\s+\d+\s*\r?\nbeginjpeg\s", poster_txt)
+            assert m_dim is not None, "Missing beginjpeg dimensions in Canon poster PRN!"
+            jw, jh = int(m_dim.group(1)), int(m_dim.group(2))
+            assert max(jw, jh) <= 3600 and min(jw, jh) <= 2600, f"Zero-copy poster blew up to {jw}x{jh}px!"
+
             ev_cancel = threading.Event()
             ev_cancel.set()
             cancelled_ok = False

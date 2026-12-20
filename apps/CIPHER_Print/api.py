@@ -2088,19 +2088,37 @@ class BatchPrintAPI:
                                 canon_printed_item_ids.add(rec["item_id"])
 
                         last_page_emit = [0.0]
+                        prog_lock = threading.Lock()
+                        prog_inflight = [False]
 
                         def _on_spool_progress(sent_pg: int, tot_pg: int) -> None:
                             now_p = time.perf_counter()
-                            if sent_pg == 1 or sent_pg == tot_pg or (now_p - last_page_emit[0]) >= 0.25:
+                            if sent_pg != 1 and sent_pg != tot_pg and (now_p - last_page_emit[0]) < 0.35:
+                                return
+                            # Never block the GDI print loop on pywebview EdgeChrome.evaluate_js (which blocks on a semaphore
+                            # when the window is minimized or occluded!)
+                            with prog_lock:
+                                if prog_inflight[0]:
+                                    return
+                                prog_inflight[0] = True
                                 last_page_emit[0] = now_p
-                                self._emit("print_progress", {
-                                    "current": sent_pg,
-                                    "total": max(1, tot_pg),
-                                    "file": f"{batch_title} → {p_name[:22]}",
-                                    "printer": p_name,
-                                    "round": repeat_batch,
-                                    "rounds": repeat_batch,
-                                })
+                            payload_p = {
+                                "current": sent_pg,
+                                "total": max(1, tot_pg),
+                                "file": f"{batch_title} → {p_name[:22]}",
+                                "printer": p_name,
+                                "round": repeat_batch,
+                                "rounds": repeat_batch,
+                            }
+
+                            def _send_async() -> None:
+                                try:
+                                    self._emit("print_progress", payload_p)
+                                finally:
+                                    with prog_lock:
+                                        prog_inflight[0] = False
+
+                            threading.Thread(target=_send_async, daemon=True).start()
 
                         print_batch_to_windows_printer(
                             spool_entries,

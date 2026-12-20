@@ -1452,33 +1452,44 @@ def _send_page_sources_to_gdi(
     dc = win32ui.CreateDCFromHandle(hdc)
     started_doc = False
     try:
+        HORZRES = 8
+        VERTRES = 10
+        LOGPIXELSX = 88
+        LOGPIXELSY = 90
+        printable_w = max(100, dc.GetDeviceCaps(HORZRES))
+        printable_h = max(100, dc.GetDeviceCaps(VERTRES))
+        printer_dpi_x = max(72, dc.GetDeviceCaps(LOGPIXELSX) or dpi)
+        printer_dpi_y = max(72, dc.GetDeviceCaps(LOGPIXELSY) or dpi)
+
+        # Cap GDI bitmap rasterization at 300 DPI (4x faster on 600 DPI Canon Fiery/RICOH with identical print sharpness)
+        eff_dpi = min(300, max(120, int(dpi)), max(printer_dpi_x, printer_dpi_y, 300))
+        target_paper_w = printable_w * (eff_dpi / float(printer_dpi_x))
+        target_paper_h = printable_h * (eff_dpi / float(printer_dpi_y))
+        cs = fitz.csGRAY if grayscale else fitz.csRGB
+
+        # Query driver JPEG support BEFORE StartDoc (matches PrintShop PDF Studio & avoids mid-job ExtEscape on PSCRIPT5)
+        real_dc = _is_real_gdi_dc(hdc)
+        use_jpeg_gdi = bool(real_dc and _dc_supports_jpeg(int(hdc)))
+        use_gray8_gdi = bool(real_dc and (not use_jpeg_gdi) and grayscale)
+
         if output_file:
             dc.StartDoc(job_title, output_file)
         else:
             dc.StartDoc(job_title)
         started_doc = True
 
-        HORZRES = 8
-        VERTRES = 10
-        LOGPIXELSX = 88
-        LOGPIXELSY = 90
-        printable_w = dc.GetDeviceCaps(HORZRES)
-        printable_h = dc.GetDeviceCaps(VERTRES)
-        printer_dpi_x = dc.GetDeviceCaps(LOGPIXELSX) or dpi
-        printer_dpi_y = dc.GetDeviceCaps(LOGPIXELSY) or dpi
-
-        eff_dpi = min(max(120, int(dpi)), max(printer_dpi_x, printer_dpi_y, 300))
-        mat = fitz.Matrix(eff_dpi / 72.0, eff_dpi / 72.0)
-        cs = fitz.csGRAY if grayscale else fitz.csRGB
-
-        real_dc = _is_real_gdi_dc(hdc)
-        use_jpeg_gdi = bool(real_dc and _dc_supports_jpeg(int(hdc)))
-        use_gray8_gdi = bool(real_dc and (not use_jpeg_gdi) and grayscale)
-
         def _render_one(doc_obj: fitz.Document, p_idx: int) -> tuple[tuple[Any, ...], tuple[int, int, int, int], int]:
-            pix = doc_obj[p_idx].get_pixmap(matrix=mat, colorspace=cs, alpha=False)
+            page = doc_obj[p_idx]
+            pw_pt = max(1.0, float(page.rect.width))
+            ph_pt = max(1.0, float(page.rect.height))
+            rotate_90 = (pw_pt > ph_pt) != (printable_w > printable_h)
+            eff_pt_w, eff_pt_h = (ph_pt, pw_pt) if rotate_90 else (pw_pt, ph_pt)
+            # Fit directly to the target paper pixels at eff_dpi so giant posters / 72-DPI Canva PDFs
+            # never blow up to 100-200 MP bitmaps in zero-copy passthrough (keeps Canon Fiery RIP instant!)
+            fit_scale = min(target_paper_w / eff_pt_w, target_paper_h / eff_pt_h)
+            fit_scale = max(0.05, min(fit_scale, (eff_dpi / 72.0) * 4.0))
+            pix = page.get_pixmap(matrix=fitz.Matrix(fit_scale, fit_scale), colorspace=cs, alpha=False)
             w, h = pix.width, pix.height
-            rotate_90 = (w > h) != (printable_w > printable_h)
             eff_w, eff_h = (h, w) if rotate_90 else (w, h)
             ratio = min(printable_w / max(eff_w, 1), printable_h / max(eff_h, 1))
             dst_w = int(round(eff_w * ratio))
