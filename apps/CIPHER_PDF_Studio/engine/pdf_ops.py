@@ -1483,8 +1483,8 @@ def page_tools(pdf_bytes: bytes, opts: Optional[Dict] = None) -> Tuple[bytes, Di
             if collate and indices == list(range(n_pages)):
                 new_order = list(range(n_pages)) * copies
             elif collate:
-                # Place extra collated copies after original sequence of selected pages
-                new_order = list(range(n_pages)) + list(indices) * (copies - 1)
+                ins_pos = max(indices) + 1
+                new_order = list(range(ins_pos)) + list(indices) * (copies - 1) + list(range(ins_pos, n_pages))
             else:
                 new_order = []
                 for idx in range(n_pages):
@@ -1530,11 +1530,17 @@ def page_tools(pdf_bytes: bytes, opts: Optional[Dict] = None) -> Tuple[bytes, Di
             new_order = order
 
         elif action == "copy_to":
-            src_p = max(1, min(n_pages, int(cfg.get("src_page") or cfg.get("current_page") or 1)))
-            src_idx = src_p - 1
-            ins_idx = max(0, min(n_pages, int(cfg.get("insert_index") if cfg.get("insert_index") is not None else src_p)))
+            raw_src_pages = cfg.get("src_pages")
+            if isinstance(raw_src_pages, list) and raw_src_pages:
+                src_idxs = [int(p) - 1 for p in raw_src_pages if 1 <= int(p) <= n_pages]
+            else:
+                src_p = max(1, min(n_pages, int(cfg.get("src_page") or cfg.get("current_page") or 1)))
+                src_idxs = [src_p - 1]
+            if not src_idxs:
+                raise ValueError("لم يتم تحديد صفحات صالحة للنسخ.")
+            ins_idx = max(0, min(n_pages, int(cfg.get("insert_index") if cfg.get("insert_index") is not None else (src_idxs[-1] + 1))))
             new_order = list(range(n_pages))
-            new_order.insert(ins_idx, src_idx)
+            new_order[ins_idx:ins_idx] = src_idxs
 
         elif action == "delete":
             del_set = set(indices)
@@ -1562,6 +1568,52 @@ def page_tools(pdf_bytes: bytes, opts: Optional[Dict] = None) -> Tuple[bytes, Di
                     pg.set_rotation((cur_rot + delta) % 360)
             out_bytes = src_doc.tobytes(garbage=1)
             out_count = len(src_doc)
+            return out_bytes, {
+                "action": action,
+                "new_page_count": out_count,
+                "affected_count": len(indices),
+                "rotated_indices": sorted(index_set),
+            }
+        elif action == "rotate_content":
+            rot_mode = str(cfg.get("angle") or "90").strip().lower()
+            delta = int(float(rot_mode))
+            if delta % 90 != 0:
+                raise ValueError("زاوية التدوير يجب أن تكون من مضاعفات 90°.")
+            eff_delta = delta % 360
+            index_set = set(indices)
+            if eff_delta == 0:
+                return pdf_bytes, {
+                    "action": action,
+                    "new_page_count": n_pages,
+                    "affected_count": len(indices),
+                    "rotated_indices": [],
+                }
+            pymupdf_rot = (-eff_delta) % 360
+            out_doc = pymupdf.open()
+            try:
+                for idx in range(n_pages):
+                    if idx not in index_set:
+                        out_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
+                    else:
+                        pg = src_doc[idx]
+                        vr = pg.rect
+                        pw, ph = max(1.0, float(vr.width)), max(1.0, float(vr.height))
+                        rw, rh = (ph, pw) if eff_delta in (90, 270) else (pw, ph)
+                        sc = min(pw / rw, ph / rh)
+                        dw, dh = rw * sc, rh * sc
+                        dx0, dy0 = (pw - dw) / 2.0, (ph - dh) / 2.0
+                        op = out_doc.new_page(width=pw, height=ph)
+                        op.show_pdf_page(
+                            pymupdf.Rect(dx0, dy0, dx0 + dw, dy0 + dh),
+                            src_doc,
+                            idx,
+                            clip=vr,
+                            rotate=pymupdf_rot,
+                        )
+                out_bytes = out_doc.tobytes(garbage=1)
+                out_count = len(out_doc)
+            finally:
+                out_doc.close()
             return out_bytes, {
                 "action": action,
                 "new_page_count": out_count,

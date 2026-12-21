@@ -2625,14 +2625,6 @@
               '</div>' +
             '</div>' +
             '<div id="rp-scale-wrap" class="field-row hidden"><label>نسبة تكبير/تصغير التصميم (%)</label><input id="rp-scale-pct" type="number" min="5" max="500" step="1" value="100" /></div>' +
-            '<div class="field-row"><label>تدوير التصميم</label>' +
-              '<select id="rp-rot">' +
-                '<option value="0" selected>0° (بدون تدوير)</option>' +
-                '<option value="90">90° يمين</option>' +
-                '<option value="180">180° قلب</option>' +
-                '<option value="270">270° يسار</option>' +
-              '</select>' +
-            '</div>' +
           '</div>' +
 
           '<div class="wiz-section">' +
@@ -2771,7 +2763,7 @@
         sync_page_with_design: syncBoth,
         scale_pct: parseFloat(document.getElementById("rp-scale-pct").value || "100") || 100,
         fit_mode: document.getElementById("rp-fit-mode").value,
-        design_rotate: parseInt(document.getElementById("rp-rot").value || "0", 10) || 0,
+        design_rotate: 0,
         page_size_mode: pMode,
         page_w_pt: pwPt,
         page_h_pt: phPt,
@@ -2883,12 +2875,6 @@
       refreshPreview();
     });
 
-    document.getElementById("rp-rot").addEventListener("change", function () {
-      var r = parseInt(this.value || "0", 10) || 0;
-      aspect = (r === 90 || r === 270) ? (origH / Math.max(1, origW)) : (origW / Math.max(1, origH));
-      refreshPreview();
-    });
-
     document.getElementById("rp-prev-dec").addEventListener("click", function () {
       if (previewPageIdx > 0) { previewPageIdx--; if (lastLayout) redrawResizePlaceLocal(); else refreshPreview(); }
     });
@@ -2902,7 +2888,7 @@
     });
 
     document.querySelectorAll("#modal-body input, #modal-body select").forEach(function (el) {
-      if (el.id === "rp-dw" || el.id === "rp-dh" || el.id === "rp-design-preset" || el.id === "rp-rot" || el.id === "rp-sync-both") return;
+      if (el.id === "rp-dw" || el.id === "rp-dh" || el.id === "rp-design-preset" || el.id === "rp-sync-both") return;
       el.addEventListener("change", refreshPreview);
       el.addEventListener("input", refreshPreview);
     });

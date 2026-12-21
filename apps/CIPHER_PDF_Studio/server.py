@@ -597,7 +597,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             store: DocumentStore = self.server.store
             if len(parts) == 3 and parts[0] == "api" and parts[1] == "docs":
                 closed = store.close_doc(parts[2])
-                self._send_json(HTTPStatus.OK, {"ok": closed, "docs": store.list_docs()})
+                remaining = store.list_docs()
+                printer_reset = False
+                if not remaining:
+                    printer.reset_session_print_settings()
+                    printer_reset = True
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": closed, "docs": remaining, "printer_reset": printer_reset},
+                )
                 return
             if len(parts) == 4 and parts[0] == "api" and parts[1] == "presets" and parts[2] == "sheets":
                 removed = delete_custom_sheet(parts[3])
@@ -758,6 +766,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 else:
                     info = store.create_from_bytes(name, raw, source_path=None, dirty=False)
                 self._send_json(HTTPStatus.OK, {"ok": True, "doc": info, "all_docs": store.list_docs()})
+                return
+
+            if path == "/api/docs/reorder":
+                body = self._read_json()
+                order = [str(x) for x in (body.get("order") or []) if x]
+                self._send_json(HTTPStatus.OK, {"ok": True, "all_docs": store.reorder_docs(order)})
                 return
 
             if path == "/api/temp-upload":
@@ -1043,6 +1057,53 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     if op == "page-tools":
                         upd, meta = store.apply_page_tools_fast(doc_id, body)
                         self._send_json(HTTPStatus.OK, {"ok": True, "updated_doc": upd, "meta": meta, "all_docs": store.list_docs()})
+                        return
+
+                    if op == "transfer-pages":
+                        pages = [int(p) for p in (body.get("pages") or [])]
+                        if not pages:
+                            raise ValueError("لم يتم تحديد صفحات للنقل.")
+                        ext_b = store.extract_pages_fast(doc_id, pages)
+                        create_new = bool(body.get("create_new", False))
+                        target_doc_id = str(body.get("target_doc_id") or "").strip()
+                        if create_new or not target_doc_id:
+                            new_name = _safe_filename(src_name, f"صفحة_{pages[0]}" if len(pages) == 1 else f"{len(pages)}_صفحات")
+                            new_info = store.create_from_bytes(new_name, ext_b, source_path=None, dirty=True)
+                            self._send_json(
+                                HTTPStatus.OK,
+                                {
+                                    "ok": True,
+                                    "created_docs": [new_info],
+                                    "added_count": len(pages),
+                                    "all_docs": store.list_docs(),
+                                },
+                            )
+                            return
+                        dst_info = store.get_doc_info(target_doc_id)
+                        dst_prev_n = max(1, int(dst_info.get("page_count") or 1))
+                        lbl = f"إضافة {len(pages)} صفحة من {src_name}"
+                        upd, meta = store.apply_insert_pages_fast(
+                            target_doc_id,
+                            {
+                                "insert_type": "from_file",
+                                "where": "after_last",
+                                "current_page": dst_prev_n,
+                                "count": 1,
+                            },
+                            source_pdf_bytes=ext_b,
+                            action_label=lbl,
+                        )
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "ok": True,
+                                "updated_doc": upd,
+                                "inserted_page": dst_prev_n + 1,
+                                "added_count": len(pages),
+                                "meta": meta,
+                                "all_docs": store.list_docs(),
+                            },
+                        )
                         return
 
                     if op == "insert-pages":

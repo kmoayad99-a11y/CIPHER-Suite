@@ -29,6 +29,9 @@
   var toastTimer = null;
   var pendingTempResolve = null;
   var activeDrag = null;
+  var activeTabDrag = null;
+  var suppressTabClick = false;
+  var previewRotateScope = "selected";
   var suppressThumbClick = false;
   var stageZoomResTimer = null;
   var lastWheelPageFlipAt = 0;
@@ -354,8 +357,20 @@
 
     list.querySelectorAll(".doc-tab").forEach(function (el) {
       el.addEventListener("click", function (e) {
+        if (suppressTabClick) return;
         if (e.target && e.target.hasAttribute("data-close")) return;
         selectDoc(this.getAttribute("data-did"));
+      });
+      el.addEventListener("pointerdown", function (e) {
+        if (e.button !== 0 || state.docs.length < 2) return;
+        if (e.target && e.target.hasAttribute("data-close")) return;
+        activeTabDrag = {
+          did: this.getAttribute("data-did"),
+          el: this,
+          startX: e.clientX,
+          startY: e.clientY,
+          started: false
+        };
       });
     });
     list.querySelectorAll("[data-close]").forEach(function (btn) {
@@ -363,6 +378,45 @@
         closeDoc(this.getAttribute("data-close"));
       });
     });
+  }
+
+  function clearTabBarDropHighlights() {
+    var tb = $("doc-tabbar");
+    if (tb) tb.classList.remove("tab-bar-drop-new");
+    document.querySelectorAll(".doc-tab.tab-drop-target").forEach(function (el) {
+      el.classList.remove("tab-drop-target");
+    });
+  }
+
+  function detectTabBarTargetAt(clientX, clientY) {
+    var tb = $("doc-tabbar");
+    if (!tb) return null;
+    var r = tb.getBoundingClientRect();
+    if (clientY < r.top - 4 || clientY > r.bottom + 8 || clientX < r.left - 4 || clientX > r.right + 4) {
+      return null;
+    }
+    var hit = document.elementFromPoint(clientX, clientY);
+    var tabEl = hit && hit.closest ? hit.closest(".doc-tab[data-did]") : null;
+    if (!tabEl) {
+      var tabs = tb.querySelectorAll(".doc-tab[data-did]");
+      for (var i = 0; i < tabs.length; i++) {
+        var tr = tabs[i].getBoundingClientRect();
+        if (clientX >= tr.left && clientX <= tr.right && clientY >= tr.top - 4 && clientY <= tr.bottom + 8) {
+          tabEl = tabs[i];
+          break;
+        }
+      }
+    }
+    if (tabEl) {
+      var titleEl = tabEl.querySelector(".tab-title");
+      return {
+        kind: "tab",
+        docId: tabEl.getAttribute("data-did"),
+        tabEl: tabEl,
+        name: titleEl ? titleEl.textContent : ""
+      };
+    }
+    return { kind: "new", docId: null, tabEl: null, name: "" };
   }
 
   function refreshToolbarState() {
@@ -408,6 +462,11 @@
 
     $("welcome-screen").classList.toggle("hidden", has);
     $("pdf-stage").classList.toggle("hidden", !has);
+    var rotWrap = $("preview-rotate-wrap");
+    if (rotWrap) {
+      rotWrap.classList.toggle("hidden", !has);
+      if (!has) closePreviewRotateMenu();
+    }
   }
 
   function buildPageBoxOverlaySvg(pgInfo, searchBoxes) {
@@ -965,13 +1024,28 @@
     renderThumbnailsActiveOnly(Boolean(o.focusThumb));
   }
 
+  function getSelectedOrCurrentPages(anchorPno) {
+    var total = (state.activeDocInfo && state.activeDocInfo.page_count) || 1;
+    var sel = normalizePageList(state.selectedPages, total);
+    if (anchorPno != null) {
+      var p = Math.max(1, Math.min(total, parseInt(anchorPno, 10) || 1));
+      if (sel.length > 1 && sel.indexOf(p) >= 0) return sel;
+      return [p];
+    }
+    if (sel.length > 0) return sel;
+    return [Math.max(1, Math.min(total, state.currentPage || 1))];
+  }
+
   function copyPageToClipboard(pno) {
     if (!state.activeDocId) return Promise.resolve();
-    var target = pno || state.currentPage || 1;
-    return api("POST", "/api/docs/" + state.activeDocId + "/clipboard/copy", { pages: [target] }).then(function (res) {
+    var targets = getSelectedOrCurrentPages(pno);
+    return api("POST", "/api/docs/" + state.activeDocId + "/clipboard/copy", { pages: targets }).then(function (res) {
       state.clipboard = res.clipboard;
-      showToast("تم نسخ الصفحة " + target + " — اضغط Ctrl+V أو كلك يمين للصق.", "ok");
-    }).catch(function (e) { showToast("تعذر نسخ الصفحة: " + e.message, "err"); });
+      var msg = targets.length === 1
+        ? ("تم نسخ الصفحة " + targets[0] + " — اضغط Ctrl+V أو كلك يمين للصق.")
+        : ("تم نسخ " + targets.length + " صفحات (" + targets.join(", ") + ") — اضغط Ctrl+V للصق.");
+      showToast(msg, "ok");
+    }).catch(function (e) { showToast("تعذر نسخ الصفحات: " + e.message, "err"); });
   }
 
   function pasteClipboardAt(pno, where) {
@@ -997,23 +1071,123 @@
     });
   }
 
-  function duplicatePageNow(pno) {
-    if (!state.activeDocId) return Promise.resolve();
-    var target = pno || state.currentPage || 1;
+  function duplicatePageNow(pno, copies, collateOpt) {
+    if (!state.activeDocId || !state.activeDocInfo) return Promise.resolve();
+    var targets = getSelectedOrCurrentPages(pno);
+    var repCopies = Math.max(2, Math.min(100, parseInt(copies || "2", 10) || 2));
+    var useCollate = (typeof collateOpt === "boolean") ? collateOpt : (targets.length > 1);
     var prevPage = state.currentPage;
     var prevSel = Array.isArray(state.selectedPages) ? state.selectedPages.slice() : [];
     var prevLast = state.lastSelectedPage;
-    state.currentPage = target + 1;
+    var nextFocus = useCollate ? (targets[targets.length - 1] + 1) : (targets[0] + 1);
+    state.currentPage = nextFocus;
+    state.selectedPages = [nextFocus];
+    state.lastSelectedPage = nextFocus;
+    var msg = targets.length === 1
+      ? ("تم تكرار الصفحة " + targets[0] + (repCopies > 2 ? (" (" + repCopies + " نسخ)") : "") + "!")
+      : ("تم تكرار " + targets.length + " صفحات (" + targets.join(", ") + ")" + (repCopies > 2 ? (" × " + repCopies) : "") + "!");
     return runOp("/api/docs/" + state.activeDocId + "/ops/page-tools", {
       action: "duplicate",
-      scope: "current",
-      current_page: target,
-      copies: 2,
-      collate: false
-    }, "تم تكرار الصفحة " + target + "!").catch(function () {
+      scope: "custom",
+      custom_expr: targets.join(","),
+      current_page: targets[0],
+      copies: repCopies,
+      collate: useCollate
+    }, msg).catch(function () {
       state.currentPage = prevPage;
       state.selectedPages = prevSel;
       state.lastSelectedPage = prevLast;
+    });
+  }
+
+  function closePreviewRotateMenu() {
+    var m = $("preview-rotate-menu");
+    var b = $("btn-preview-rotate");
+    if (m) {
+      m.classList.add("hidden");
+      m.innerHTML = "";
+    }
+    if (b) {
+      b.classList.remove("open");
+      b.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  function rotatePagesInPlace(actionKind, angleDeg, scopeMode) {
+    if (!state.activeDocId || !state.activeDocInfo) return Promise.resolve();
+    var isAll = (scopeMode === "all");
+    var targets = getSelectedOrCurrentPages(null);
+    var payload = {
+      action: actionKind,
+      angle: String(angleDeg),
+      scope: isAll ? "all" : "custom",
+      current_page: state.currentPage || 1
+    };
+    if (!isAll) payload.custom_expr = targets.join(",");
+    var whatTxt = (actionKind === "rotate_content") ? "الشكل داخل الصفحة" : "الورقة";
+    var targetTxt = isAll
+      ? "جميع الصفحات"
+      : (targets.length === 1 ? ("صفحة " + targets[0]) : (targets.length + " صفحات"));
+    return runOp(
+      "/api/docs/" + state.activeDocId + "/ops/page-tools",
+      payload,
+      "تم تدوير " + whatTxt + " (" + targetTxt + ") في نفس الملف."
+    );
+  }
+
+  function openPreviewRotateMenu() {
+    var doc = state.activeDocInfo;
+    var menu = $("preview-rotate-menu");
+    var btn = $("btn-preview-rotate");
+    if (!doc || !menu || !btn) return;
+    closeAllMenus();
+    closeThumbContextMenu();
+
+    var targets = getSelectedOrCurrentPages(null);
+    var selLabel = targets.length > 1 ? ("المحددة (" + targets.length + ")") : ("الصفحة " + targets[0]);
+    if (doc.page_count <= 1) previewRotateScope = "selected";
+
+    menu.innerHTML =
+      '<div class="ctx-header"><span>تدوير في نفس الملف</span><small style="color:var(--text-muted)">حفظ مباشر بدون ملف جديد</small></div>' +
+      (doc.page_count > 1 ? (
+        '<div class="rot-scope-bar">' +
+          '<button type="button" class="rot-scope-btn' + (previewRotateScope !== "all" ? " active" : "") + '" data-rot-scope="selected">' + escHtml(selLabel) + "</button>" +
+          '<button type="button" class="rot-scope-btn' + (previewRotateScope === "all" ? " active" : "") + '" data-rot-scope="all">كل الصفحات (' + doc.page_count + ")</button>" +
+        "</div>"
+      ) : "") +
+      '<div class="ctx-section-lbl">تدوير الورقة</div>' +
+      '<button type="button" class="ctx-item" data-prot="rotate:90"><span>↻ تدوير 90° يمين</span></button>' +
+      '<button type="button" class="ctx-item" data-prot="rotate:-90"><span>↺ تدوير 90° يسار</span></button>' +
+      '<button type="button" class="ctx-item" data-prot="rotate:180"><span>⇅ قلب الورقة 180°</span></button>' +
+      '<div class="ctx-sep"></div>' +
+      '<div class="ctx-section-lbl">تدوير الشكل داخل نفس مقاس الورقة</div>' +
+      '<button type="button" class="ctx-item" data-prot="rotate_content:90"><span>⟳ تدوير الشكل 90° يمين</span></button>' +
+      '<button type="button" class="ctx-item" data-prot="rotate_content:-90"><span>⟲ تدوير الشكل 90° يسار</span></button>' +
+      '<button type="button" class="ctx-item" data-prot="rotate_content:180"><span>↕ قلب الشكل 180°</span></button>';
+
+    menu.classList.remove("hidden");
+    btn.classList.add("open");
+    btn.setAttribute("aria-expanded", "true");
+
+    menu.querySelectorAll("[data-rot-scope]").forEach(function (sb) {
+      sb.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        previewRotateScope = this.getAttribute("data-rot-scope");
+        menu.querySelectorAll("[data-rot-scope]").forEach(function (b2) {
+          b2.classList.toggle("active", b2.getAttribute("data-rot-scope") === previewRotateScope);
+        });
+      });
+    });
+
+    menu.querySelectorAll("[data-prot]").forEach(function (ab) {
+      ab.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var parts = String(this.getAttribute("data-prot") || "").split(":");
+        closePreviewRotateMenu();
+        if (parts.length === 2) {
+          rotatePagesInPlace(parts[0], parts[1], previewRotateScope);
+        }
+      });
     });
   }
 
@@ -1142,21 +1316,27 @@
 
     var hasClip = Boolean(state.clipboard && state.clipboard.temp_id);
     var clipHint = hasClip ? ('<small style="color:var(--text-muted)">نسخة ص ' + state.clipboard.pages.join(",") + "</small>") : "";
-    var multiDel = state.selectedPages && state.selectedPages.indexOf(pno) >= 0 && state.selectedPages.length > 1;
-    var delTargets = multiDel ? state.selectedPages.slice() : [pno];
+    var selTargets = getSelectedOrCurrentPages(pno);
+    var multiSel = selTargets.length > 1;
+    var delTargets = selTargets;
     var delDisabled = doc.page_count <= 1 || delTargets.length >= doc.page_count;
+    var headerLabel = multiSel ? (selTargets.length + " صفحات محددة") : ("صفحة " + pno);
+    var copyLabel = multiSel ? ("📋 نسخ " + selTargets.length + " صفحات محددة") : "📋 نسخ الصفحة";
+    var dup1Label = multiSel ? ("📑 تكرار " + selTargets.length + " صفحات محددة") : "📑 تكرار الصفحة (نسخة إضافية)";
+    var dupNLabel = multiSel ? ("📑 تكرار " + selTargets.length + " صفحات بعدد محدد...") : "📑 تكرار بعدد محدد...";
     var delLabel = delTargets.length > 1 ? ("🗑 حذف " + delTargets.length + " صفحات محددة") : "🗑 حذف الصفحة";
     menu.innerHTML =
-      '<div class="ctx-header"><span>صفحة ' + pno + "</span>" + clipHint + "</div>" +
-      '<button type="button" class="ctx-item" data-ctx="copy"><span>📋 نسخ الصفحة</span><span class="menu-kbd">Ctrl+C</span></button>' +
+      '<div class="ctx-header"><span>' + headerLabel + "</span>" + clipHint + "</div>" +
+      '<button type="button" class="ctx-item" data-ctx="copy"><span>' + copyLabel + '</span><span class="menu-kbd">Ctrl+C</span></button>' +
       '<button type="button" class="ctx-item" data-ctx="paste-before" ' + (hasClip ? "" : "disabled") + '><span>📥 لصق قبل صفحة ' + pno + "</span></button>" +
       '<button type="button" class="ctx-item" data-ctx="paste-after" ' + (hasClip ? "" : "disabled") + '><span>📥 لصق بعد صفحة ' + pno + '</span><span class="menu-kbd">Ctrl+V</span></button>' +
       '<div class="ctx-sep"></div>' +
-      '<button type="button" class="ctx-item" data-ctx="dup-1"><span>📑 تكرار الصفحة (نسخة إضافية)</span><span class="menu-kbd">Ctrl+D</span></button>' +
-      '<button type="button" class="ctx-item" data-ctx="dup-n"><span>📑 تكرار بعدد محدد...</span></button>' +
+      '<button type="button" class="ctx-item" data-ctx="dup-1"><span>' + dup1Label + '</span><span class="menu-kbd">Ctrl+D</span></button>' +
+      '<button type="button" class="ctx-item" data-ctx="dup-n"><span>' + dupNLabel + "</span></button>" +
       '<div class="ctx-sep"></div>' +
       '<button type="button" class="ctx-item" data-ctx="rot-90"><span>↻ تدوير 90° يمين</span></button>' +
       '<button type="button" class="ctx-item" data-ctx="rot-m90"><span>↺ تدوير 90° يسار</span></button>' +
+      '<button type="button" class="ctx-item" data-ctx="rot-180"><span>⇅ قلب 180°</span></button>' +
       '<button type="button" class="ctx-item" data-ctx="ins-blank"><span>➕ إدراج صفحة فارغة بعدها</span></button>' +
       '<div class="ctx-sep"></div>' +
       '<button type="button" class="ctx-item danger" data-ctx="delete" ' + (delDisabled ? "disabled" : "") + '><span>' + delLabel + '</span><span class="menu-kbd">Del</span></button>';
@@ -1182,14 +1362,15 @@
         } else if (act === "paste-after") {
           pasteClipboardAt(pno, "after");
         } else if (act === "dup-1") {
-          duplicatePageNow(pno);
+          duplicatePageNow(pno, 2);
         } else if (act === "dup-n") {
           openModal(
             "📑",
-            "تكرار الصفحة رقم " + pno,
+            multiSel ? ("تكرار " + selTargets.length + " صفحات محددة") : ("تكرار الصفحة رقم " + pno),
             '<div class="wiz-controls"><div class="wiz-section">' +
-              '<div class="field-row"><label>إجمالي عدد النسخ المطلوب في هذا الموضع (يشمل الصفحة الأصلية):</label>' +
+              '<div class="field-row"><label>إجمالي عدد النسخ المطلوب (يشمل الأصل):</label>' +
               '<input id="dup-total-copies" type="number" min="2" max="100" value="3" /></div>' +
+              (multiSel ? '<label class="check-row"><input id="dup-collate" type="checkbox" checked /> ترتيب النسخ كمجموعة متسلسلة (مثال: 1، 2 ثم 1، 2)</label>' : "") +
             '</div></div>',
             '<span style="flex:1"></span><button type="button" id="dup-cancel-btn" class="btn-secondary">إلغاء</button>' +
             '<button type="button" id="dup-confirm-btn" class="btn-primary">تنفيذ التكرار</button>',
@@ -1198,21 +1379,19 @@
           $("dup-cancel-btn").addEventListener("click", closeModal);
           $("dup-confirm-btn").addEventListener("click", function () {
             var n = Math.max(2, Math.min(100, parseInt($("dup-total-copies").value || "2", 10) || 2));
-            runOp("/api/docs/" + did + "/ops/page-tools", {
-              action: "duplicate",
-              scope: "current",
-              current_page: pno,
-              copies: n,
-              collate: false
-            }, "تم تكرار الصفحة " + pno + " (" + n + " نسخ)!");
+            var colEl = $("dup-collate");
+            var colVal = colEl ? colEl.checked : false;
+            duplicatePageNow(pno, n, colVal);
           });
-        } else if (act === "rot-90" || act === "rot-m90") {
+        } else if (act === "rot-90" || act === "rot-m90" || act === "rot-180") {
+          var ang = act === "rot-90" ? "90" : (act === "rot-m90" ? "-90" : "180");
           runOp("/api/docs/" + did + "/ops/page-tools", {
             action: "rotate",
-            scope: "current",
-            current_page: pno,
-            angle: act === "rot-90" ? "90" : "-90"
-          }, "تم تدوير الصفحة " + pno + ".");
+            scope: "custom",
+            custom_expr: selTargets.join(","),
+            current_page: selTargets[0],
+            angle: ang
+          }, multiSel ? ("تم تدوير " + selTargets.length + " صفحات.") : ("تم تدوير الصفحة " + pno + "."));
         } else if (act === "ins-blank") {
           var prevInsPage = state.currentPage;
           var prevInsSel = Array.isArray(state.selectedPages) ? state.selectedPages.slice() : [];
@@ -1249,6 +1428,37 @@
       ghost.style.top = Math.round(clientY) + "px";
     }
 
+    clearTabBarDropHighlights();
+    var tbHit = detectTabBarTargetAt(clientX, clientY);
+    if (tbHit && tbHit.kind === "tab" && tbHit.docId && tbHit.docId !== state.activeDocId) {
+      activeDrag.targetTabId = tbHit.docId;
+      activeDrag.targetTabName = tbHit.name || "";
+      activeDrag.targetNewTab = false;
+      tbHit.tabEl.classList.add("tab-drop-target");
+      dropLine.classList.add("hidden");
+      syncThumbDragCopyUi();
+      return;
+    }
+    if (tbHit && tbHit.kind === "new") {
+      activeDrag.targetTabId = null;
+      activeDrag.targetTabName = "";
+      activeDrag.targetNewTab = true;
+      var tb = $("doc-tabbar");
+      if (tb) tb.classList.add("tab-bar-drop-new");
+      dropLine.classList.add("hidden");
+      syncThumbDragCopyUi();
+      return;
+    }
+    activeDrag.targetTabId = null;
+    activeDrag.targetTabName = "";
+    activeDrag.targetNewTab = false;
+
+    if (!activeDrag.copyMode && activeDrag.pageCount < 2) {
+      dropLine.classList.add("hidden");
+      syncThumbDragCopyUi();
+      return;
+    }
+
     var boxRect = box.getBoundingClientRect();
     // Smooth auto-scroll near top/bottom edge of thumbnail strip
     if (clientY < boxRect.top + 32) box.scrollTop -= 12;
@@ -1283,11 +1493,14 @@
     dropLine.style.top = Math.round(relTop) + "px";
     dropLine.classList.remove("hidden");
     activeDrag.insertIdx = insertIdx;
+    syncThumbDragCopyUi();
   }
 
   function syncThumbDragCopyUi() {
     if (!activeDrag || !activeDrag.started) return;
-    var isCopy = Boolean(activeDrag.copyMode);
+    var dragCount = (activeDrag.dragPages && activeDrag.dragPages.length) ? activeDrag.dragPages.length : 1;
+    var toOtherTab = Boolean(activeDrag.targetTabId || activeDrag.targetNewTab);
+    var isCopy = toOtherTab || Boolean(activeDrag.copyMode);
     if (activeDrag.el) {
       activeDrag.el.classList.toggle("is-dragging", !isCopy);
       activeDrag.el.classList.toggle("is-copy-source", isCopy);
@@ -1298,16 +1511,33 @@
     if (ghost) {
       ghost.classList.toggle("copy-mode", isCopy);
       var cap = ghost.querySelector("span");
-      if (cap) cap.textContent = (isCopy ? "+ نسخ ص " : "نقل ص ") + activeDrag.srcPno;
+      if (cap) {
+        var unitTxt = dragCount > 1 ? (dragCount + " صفحات") : ("ص " + activeDrag.srcPno);
+        if (activeDrag.targetTabId) {
+          cap.textContent = "+ إضافة " + unitTxt + " ← " + (activeDrag.targetTabName || "تبويب");
+        } else if (activeDrag.targetNewTab) {
+          cap.textContent = "+ فتح " + unitTxt + " في ملف جديد";
+        } else if (isCopy) {
+          cap.textContent = "+ نسخ " + unitTxt;
+        } else if (activeDrag.pageCount < 2) {
+          cap.textContent = "اسحب " + unitTxt + " إلى ملف آخر بالأعلى";
+        } else {
+          cap.textContent = "نقل " + unitTxt;
+        }
+      }
     }
     document.body.style.cursor = isCopy ? "copy" : "";
   }
 
   function finishThumbDrag(e) {
     if (!activeDrag) return;
+    if (activeDrag.started && e && typeof e.clientX === "number" && typeof e.clientY === "number") {
+      updateThumbDragDropIndicator(e.clientX, e.clientY);
+    }
     var drag = activeDrag;
     activeDrag = null;
     document.body.style.cursor = "";
+    clearTabBarDropHighlights();
     var dropLine = $("thumb-drop-line");
     var ghost = $("thumb-drag-ghost");
     if (dropLine) {
@@ -1324,6 +1554,64 @@
     if (drag.started) {
       suppressThumbClick = true;
       setTimeout(function () { suppressThumbClick = false; }, 100);
+      var dragPages = (drag.dragPages && drag.dragPages.length) ? drag.dragPages.slice() : [drag.srcPno];
+
+      // 1. Dropped onto another open tab in the top bar -> transfer page(s) into that file!
+      if (drag.targetTabId && state.activeDocId) {
+        var srcDid = state.activeDocId;
+        var dstDid = drag.targetTabId;
+        var dstName = drag.targetTabName || "الملف الهدف";
+        enqueueDocMutation(function () {
+          return api("POST", "/api/docs/" + srcDid + "/ops/transfer-pages", {
+            target_doc_id: dstDid,
+            pages: dragPages
+          }).then(function (r) {
+            if (r && r.updated_doc) {
+              return applyDocUpdate(r.updated_doc, r.all_docs).then(function () {
+                if (r.inserted_page && r.inserted_page <= r.updated_doc.page_count) {
+                  goToPage(r.inserted_page, { force: true });
+                }
+                var cnt = r.added_count || dragPages.length;
+                showToast(
+                  cnt === 1
+                    ? ("تمت إضافة الصفحة إلى «" + dstName + "»!")
+                    : ("تمت إضافة " + cnt + " صفحات إلى «" + dstName + "»!"),
+                  "ok"
+                );
+              });
+            }
+          }).catch(function (err) {
+            showToast("تعذر نقل الصفحة إلى التبويب: " + ((err && err.message) || String(err)), "err");
+          });
+        });
+        return;
+      }
+
+      // 2. Dropped onto empty top tab bar / "+" -> open dragged page(s) in a brand-new tab!
+      if (drag.targetNewTab && state.activeDocId) {
+        var extractDid = state.activeDocId;
+        enqueueDocMutation(function () {
+          return api("POST", "/api/docs/" + extractDid + "/ops/transfer-pages", {
+            create_new: true,
+            pages: dragPages
+          }).then(function (r) {
+            if (r && r.created_docs && r.created_docs.length > 0) {
+              return applyDocUpdate(r.created_docs[r.created_docs.length - 1], r.all_docs).then(function () {
+                showToast(
+                  dragPages.length === 1
+                    ? "تم فتح الصفحة في ملف جديد مستقل!"
+                    : ("تم فتح " + dragPages.length + " صفحات في ملف جديد مستقل!"),
+                  "ok"
+                );
+              });
+            }
+          }).catch(function (err) {
+            showToast("تعذر فتح الصفحات في ملف جديد: " + ((err && err.message) || String(err)), "err");
+          });
+        });
+        return;
+      }
+
       var fromIdx = drag.srcPno - 1;
       var insertIdx = typeof drag.insertIdx === "number" ? drag.insertIdx : fromIdx;
       var prevDragPage = state.currentPage;
@@ -1332,18 +1620,50 @@
       if (isCopy && state.activeDocId) {
         var copyDid = state.activeDocId;
         var insIdx = Math.max(0, Math.min(drag.pageCount, insertIdx));
-        state.currentPage = Math.max(1, Math.min(drag.pageCount + 1, insIdx + 1));
+        state.currentPage = Math.max(1, Math.min(drag.pageCount + dragPages.length, insIdx + 1));
         state.selectedPages = [state.currentPage];
         state.lastSelectedPage = state.currentPage;
         runOp(
           "/api/docs/" + copyDid + "/ops/page-tools",
-          { action: "copy_to", src_page: drag.srcPno, insert_index: insIdx },
-          "تم نسخ الصفحة " + drag.srcPno + " إلى الموضع " + (insIdx + 1) + "!"
+          { action: "copy_to", src_page: drag.srcPno, src_pages: dragPages, insert_index: insIdx },
+          dragPages.length === 1
+            ? ("تم نسخ الصفحة " + drag.srcPno + " إلى الموضع " + (insIdx + 1) + "!")
+            : ("تم نسخ " + dragPages.length + " صفحات إلى الموضع " + (insIdx + 1) + "!")
         ).catch(function () {
           state.currentPage = prevDragPage;
           state.selectedPages = prevDragSel;
           state.lastSelectedPage = prevDragLast;
         });
+      } else if (dragPages.length > 1 && drag.pageCount >= 2 && state.activeDocId) {
+        var moveMultiDid = state.activeDocId;
+        var movingSet = {};
+        dragPages.forEach(function (p) { movingSet[p] = true; });
+        var rem = [];
+        var beforeCount = 0;
+        for (var mi = 1; mi <= drag.pageCount; mi++) {
+          if (!movingSet[mi]) {
+            rem.push(mi);
+            if (mi - 1 < insertIdx) beforeCount++;
+          }
+        }
+        var mOrder = rem.slice(0, beforeCount).concat(dragPages, rem.slice(beforeCount));
+        var changed = mOrder.some(function (v, idx) { return v !== idx + 1; });
+        if (changed) {
+          var nextMultiSel = [];
+          for (var ms = 0; ms < dragPages.length; ms++) nextMultiSel.push(beforeCount + ms + 1);
+          state.currentPage = nextMultiSel[0];
+          state.selectedPages = nextMultiSel;
+          state.lastSelectedPage = nextMultiSel[0];
+          runOp(
+            "/api/docs/" + moveMultiDid + "/ops/page-tools",
+            { action: "reorder", order: mOrder },
+            "تم نقل " + dragPages.length + " صفحات!"
+          ).catch(function () {
+            state.currentPage = prevDragPage;
+            state.selectedPages = prevDragSel;
+            state.lastSelectedPage = prevDragLast;
+          });
+        }
       } else {
         var dstIdx = insertIdx > fromIdx ? (insertIdx - 1) : insertIdx;
         if (dstIdx >= 0 && dstIdx < drag.pageCount && dstIdx !== fromIdx && state.activeDocId) {
@@ -1828,9 +2148,12 @@
   }
 
   function closeDoc(docId) {
-    api("DELETE", "/api/docs/" + docId).then(function () {
+    api("DELETE", "/api/docs/" + docId).then(function (r) {
       delete state.fileHandles[docId];
       evictClientCachesForDoc(docId);
+      if (r && r.printer_reset) {
+        state.printersCache = null;
+      }
       if (state.activeDocId === docId) state.activeDocId = null;
       return syncDocsList();
     }).catch(function (e) { showToast("خطأ عند إغلاق التبويب: " + e.message, "err"); });
@@ -1940,8 +2263,11 @@
     });
   }
 
-  function uploadFileList(files, dropTargetPage) {
+  function uploadFileList(files, dropTargetPage, dropOpts) {
     if (!files || files.length === 0) return;
+    var dOpts = dropOpts || {};
+    var forceNewDoc = Boolean(dOpts.forceNewDoc);
+    var explicitTargetDocId = dOpts.targetDocId ? String(dOpts.targetDocId) : null;
     var pdfFiles = [];
     var imgFiles = [];
     for (var i = 0; i < files.length; i++) {
@@ -1981,11 +2307,18 @@
     });
 
     // 2. Handle dropped images:
-    //    - If a PDF is ALREADY open (or was just opened above), add images as new pages inside it!
-    //    - If NO PDF is open, convert the 1st image into a new PDF and append any extra images in one batch!
+    //    - If forceNewDoc is true (dropped on top tab bar / "+"), always open as a brand-new standalone PDF tab!
+    //    - If explicitTargetDocId is set (dropped onto a specific tab), append images into THAT tab!
+    //    - Otherwise if a PDF is open, insert images into the active open PDF (or open new if none is open).
     if (imgFiles.length > 0) {
-      // Optimistic 0ms thumbnail preview when dropping images directly into the active open PDF
-      var canOptimisticDrop = (pdfFiles.length === 0 && Boolean(state.activeDocId) && Boolean(state.activeDocInfo) && Array.isArray(state.activeDocInfo.pages));
+      var isTargetingActive = !forceNewDoc && (!explicitTargetDocId || explicitTargetDocId === state.activeDocId);
+      var canOptimisticDrop = (
+        isTargetingActive &&
+        pdfFiles.length === 0 &&
+        Boolean(state.activeDocId) &&
+        Boolean(state.activeDocInfo) &&
+        Array.isArray(state.activeDocInfo.pages)
+      );
       var optimisticAnchor = dropTargetPage || state.currentPage || 1;
       if (canOptimisticDrop) {
         var curOpen = state.activeDocInfo;
@@ -2021,7 +2354,9 @@
       }
 
       chain = chain.then(function () {
-        var targetDocId = lastDoc ? lastDoc.doc_id : state.activeDocId;
+        var targetDocId = forceNewDoc
+          ? (lastDoc ? lastDoc.doc_id : null)
+          : (explicitTargetDocId || (lastDoc ? lastDoc.doc_id : state.activeDocId));
         var hasOpenDoc = Boolean(targetDocId);
         addedIntoExisting = hasOpenDoc;
 
@@ -2060,7 +2395,7 @@
           });
         }
 
-        // Open PDF exists -> insert image(s) via serialized queue in ONE single virtual splice
+        var insertWhere = (explicitTargetDocId && explicitTargetDocId !== state.activeDocId) ? "after_last" : "after_current";
         var insertAnchor = canOptimisticDrop
           ? optimisticAnchor
           : (dropTargetPage || (lastDoc ? lastDoc.page_count : state.currentPage) || 1);
@@ -2070,8 +2405,8 @@
             var oneImg = imgFiles[0];
             var iName = oneImg.name || "image.png";
             setStatus("جاري إضافة الصورة إلى الـ PDF: " + iName + "...");
-            var url = "/api/docs/" + targetDocId + "/ops/insert-image?where=after_current&current_page=" +
-              encodeURIComponent(String(insertAnchor)) + "&match_page_size=1";
+            var url = "/api/docs/" + targetDocId + "/ops/insert-image?where=" + encodeURIComponent(insertWhere) +
+              "&current_page=" + encodeURIComponent(String(insertAnchor)) + "&match_page_size=1";
             return fetch(url, {
               method: "POST",
               headers: { "X-Filename": encodeURIComponent(iName) },
@@ -2092,7 +2427,7 @@
           })).then(function (encoded) {
             return api("POST", "/api/docs/" + targetDocId + "/ops/insert-images", {
               images: encoded,
-              where: "after_current",
+              where: insertWhere,
               current_page: insertAnchor,
               match_page_size: true
             }).then(function (d2) {
@@ -2125,9 +2460,12 @@
           state.selectedPages = [firstInsertedPage];
           state.lastSelectedPage = firstInsertedPage;
         }
-        var shouldApply = (pendingMutationCount <= 0 || !addedIntoExisting);
+        var shouldApply = (pendingMutationCount <= 0 || !addedIntoExisting || (explicitTargetDocId && explicitTargetDocId !== state.activeDocId));
         var doneStep = shouldApply ? applyDocUpdate(lastDoc, lastAllDocs) : Promise.resolve();
         return doneStep.then(function () {
+          if (firstInsertedPage !== null && firstInsertedPage >= 1 && firstInsertedPage <= lastDoc.page_count && explicitTargetDocId && explicitTargetDocId !== state.activeDocId) {
+            goToPage(firstInsertedPage, { force: true });
+          }
           if (totalAddedImages > 0 && pdfFiles.length === 0) {
             if (addedIntoExisting) {
               showToast(
@@ -2527,6 +2865,7 @@
   function closeAllMenus() {
     document.querySelectorAll(".menu-group.open").forEach(function (g) { g.classList.remove("open"); });
     document.querySelectorAll(".menu-dropdown").forEach(function (d) { d.classList.add("hidden"); });
+    closePreviewRotateMenu();
   }
 
   function runMenuAction(action) {
@@ -2548,9 +2887,9 @@
     else if (action === "close-doc") { if (state.activeDocId) closeDoc(state.activeDocId); }
     else if (action === "undo") doUndo();
     else if (action === "redo") doRedo();
-    else if (action === "copy-page") { if (state.activeDocInfo) copyPageToClipboard(state.currentPage); }
+    else if (action === "copy-page") { if (state.activeDocInfo) copyPageToClipboard(null); }
     else if (action === "paste-page") { if (state.activeDocInfo) pasteClipboardAt(state.currentPage, "after"); }
-    else if (action === "dup-page") { if (state.activeDocInfo) duplicatePageNow(state.currentPage); }
+    else if (action === "dup-page") { if (state.activeDocInfo) duplicatePageNow(null); }
     else if (action === "search") { var sEl = $("inp-search"); if (sEl) { sEl.focus(); sEl.select(); } }
     else if (action === "zoom-in") applyStageZoom(state.zoom * 1.15);
     else if (action === "zoom-out") applyStageZoom(state.zoom / 1.15);
@@ -2664,9 +3003,22 @@
 
     document.addEventListener("click", function (e) {
       if (!e.target || !e.target.closest("#studio-menubar")) {
-        closeAllMenus();
+        document.querySelectorAll(".menu-group.open").forEach(function (g) { g.classList.remove("open"); });
+        document.querySelectorAll(".menu-dropdown").forEach(function (d) { d.classList.add("hidden"); });
+      }
+      if (!e.target || !e.target.closest("#preview-rotate-wrap")) {
+        closePreviewRotateMenu();
       }
     });
+
+    if ($("btn-preview-rotate")) {
+      $("btn-preview-rotate").addEventListener("click", function (e) {
+        e.stopPropagation();
+        var pm = $("preview-rotate-menu");
+        if (pm && !pm.classList.contains("hidden")) closePreviewRotateMenu();
+        else openPreviewRotateMenu();
+      });
+    }
 
     document.querySelectorAll(".menu-item[data-action]").forEach(function (item) {
       item.addEventListener("click", function () {
@@ -2807,14 +3159,23 @@
       if (e.target === $("modal-backdrop")) closeModal();
     });
 
-    // Global drag-and-drop PDF & Image opening / inserting
+    // Global drag-and-drop PDF & Image opening / inserting (with top tab-bar standalone-file & per-tab targeting)
     window.addEventListener("dragover", function (e) {
       if (e.dataTransfer && Array.prototype.some.call(e.dataTransfer.types || [], function (t) { return t === "Files"; })) {
         e.preventDefault();
+        clearTabBarDropHighlights();
+        var tbHit = detectTabBarTargetAt(e.clientX, e.clientY);
         var lbl = $("drop-box-label");
-        if (lbl) {
+        if (tbHit && tbHit.kind === "tab" && tbHit.tabEl) {
+          tbHit.tabEl.classList.add("tab-drop-target");
+          if (lbl) lbl.textContent = "📥 أفلت لإضافة الصورة/الملف داخل «" + (tbHit.name || "التبويب") + "»";
+        } else if (tbHit && tbHit.kind === "new") {
+          var tbEl = $("doc-tabbar");
+          if (tbEl) tbEl.classList.add("tab-bar-drop-new");
+          if (lbl) lbl.textContent = "➕ أفلت في الشريط العلوي لفتح الصورة في ملف جديد مستقل";
+        } else if (lbl) {
           lbl.textContent = state.activeDocId
-            ? "أفلت الصور هنا لإضافتها كصفحات في الملف المفتوح — أو ملفات PDF لفتحها"
+            ? "أفلت الصور هنا لإضافتها كصفحات في الملف المفتوح — أو اسحبها للشريط العلوي لفتحها كملف جديد"
             : "أفلت ملفات PDF أو صور هنا لفتحها فوراً";
         }
         $("drop-overlay").classList.remove("hidden");
@@ -2823,12 +3184,23 @@
     window.addEventListener("dragleave", function (e) {
       if (e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) {
         $("drop-overlay").classList.add("hidden");
+        clearTabBarDropHighlights();
       }
     });
     window.addEventListener("drop", function (e) {
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
         e.preventDefault();
         $("drop-overlay").classList.add("hidden");
+        clearTabBarDropHighlights();
+        var tbHit = detectTabBarTargetAt(e.clientX, e.clientY);
+        if (tbHit && tbHit.kind === "tab" && tbHit.docId) {
+          uploadFileList(e.dataTransfer.files, null, { targetDocId: tbHit.docId });
+          return;
+        }
+        if (tbHit && tbHit.kind === "new") {
+          uploadFileList(e.dataTransfer.files, null, { forceNewDoc: true });
+          return;
+        }
         var thumbItem = e.target && e.target.closest ? e.target.closest(".thumb-item[data-th-pno]") : null;
         var targetPage = thumbItem ? (parseInt(thumbItem.getAttribute("data-th-pno") || "0", 10) || null) : null;
         uploadFileList(e.dataTransfer.files, targetPage);
@@ -2958,7 +3330,11 @@
 
       if (e.key === "Escape") {
         var ctxMenu = $("thumb-context-menu");
-        if (ctxMenu && !ctxMenu.classList.contains("hidden")) {
+        var rotMenu = $("preview-rotate-menu");
+        if (rotMenu && !rotMenu.classList.contains("hidden")) {
+          e.preventDefault();
+          closePreviewRotateMenu();
+        } else if (ctxMenu && !ctxMenu.classList.contains("hidden")) {
           e.preventDefault();
           closeThumbContextMenu();
         } else if (document.querySelector(".menu-group.open")) {
@@ -3069,7 +3445,7 @@
         var selTxt = global.getSelection ? String(global.getSelection()) : "";
         if (!selTxt && state.activeDocInfo) {
           e.preventDefault();
-          copyPageToClipboard(state.currentPage);
+          copyPageToClipboard(null);
         }
       } else if (mod && !e.shiftKey && (code === "KeyV" || keyLow === "v")) {
         if (state.activeDocInfo && state.clipboard && state.clipboard.temp_id) {
@@ -3079,7 +3455,7 @@
       } else if (mod && !e.shiftKey && (code === "KeyD" || keyLow === "d")) {
         if (state.activeDocInfo) {
           e.preventDefault();
-          duplicatePageNow(state.currentPage);
+          duplicatePageNow(null);
         }
       } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         var inLeftDock = Boolean(e.target && e.target.closest && e.target.closest("#dock-left"));
@@ -3133,12 +3509,36 @@
       }
     }, true);
 
-    // Global pointer tracking for thumbnail drag-and-drop (reorder & Ctrl+Drag copy)
+    // Global pointer tracking for thumbnail drag-and-drop (reorder, Ctrl+Drag copy, cross-tab transfer) & tab reordering
     window.addEventListener("pointermove", function (e) {
+      if (activeTabDrag) {
+        if (!activeTabDrag.started) {
+          if (Math.hypot(e.clientX - activeTabDrag.startX, e.clientY - activeTabDrag.startY) < 8) return;
+          activeTabDrag.started = true;
+          if (activeTabDrag.el) activeTabDrag.el.classList.add("tab-dragging");
+        }
+        e.preventDefault();
+        var hitTab = detectTabBarTargetAt(e.clientX, e.clientY);
+        if (hitTab && hitTab.kind === "tab" && hitTab.docId && hitTab.docId !== activeTabDrag.did) {
+          var fromTi = state.docs.findIndex(function (d) { return d.doc_id === activeTabDrag.did; });
+          var toTi = state.docs.findIndex(function (d) { return d.doc_id === hitTab.docId; });
+          if (fromTi >= 0 && toTi >= 0 && fromTi !== toTi) {
+            var moved = state.docs.splice(fromTi, 1)[0];
+            state.docs.splice(toTi, 0, moved);
+            activeTabDrag.reordered = true;
+            renderTabs();
+            var reEl = document.querySelector('.doc-tab[data-did="' + activeTabDrag.did + '"]');
+            if (reEl) {
+              reEl.classList.add("tab-dragging");
+              activeTabDrag.el = reEl;
+            }
+          }
+        }
+        return;
+      }
       if (!activeDrag) return;
       activeDrag.copyMode = Boolean(e.ctrlKey || e.metaKey);
       if (!activeDrag.started) {
-        if (!activeDrag.copyMode && activeDrag.pageCount < 2) return;
         if (Math.hypot(e.clientX - activeDrag.startX, e.clientY - activeDrag.startY) < 5) return;
         activeDrag.started = true;
         var ghost = $("thumb-drag-ghost");
@@ -3147,6 +3547,7 @@
           ghost.innerHTML = (thImg ? '<img src="' + thImg.src + '" alt="" />' : "") + "<span></span>";
         }
       }
+      e.preventDefault();
       syncThumbDragCopyUi();
       updateThumbDragDropIndicator(e.clientX, e.clientY);
     });
@@ -3162,8 +3563,25 @@
         syncThumbDragCopyUi();
       }
     }, true);
-    window.addEventListener("pointerup", finishThumbDrag);
-    window.addEventListener("pointercancel", finishThumbDrag);
+    function finishAllPointerDrags(e) {
+      if (activeTabDrag) {
+        var td = activeTabDrag;
+        activeTabDrag = null;
+        document.querySelectorAll(".doc-tab.tab-dragging").forEach(function (el) {
+          el.classList.remove("tab-dragging");
+        });
+        if (td.started) {
+          suppressTabClick = true;
+          setTimeout(function () { suppressTabClick = false; }, 120);
+          if (td.reordered) {
+            api("POST", "/api/docs/reorder", { order: state.docs.map(function (d) { return d.doc_id; }) }).catch(function () {});
+          }
+        }
+      }
+      finishThumbDrag(e);
+    }
+    window.addEventListener("pointerup", finishAllPointerDrags);
+    window.addEventListener("pointercancel", finishAllPointerDrags);
     document.addEventListener("mousedown", function (e) {
       var m = $("thumb-context-menu");
       if (m && !m.classList.contains("hidden") && (!e.target || !e.target.closest("#thumb-context-menu"))) {
@@ -3248,15 +3666,20 @@
       if (!el) return;
       closeThumbContextMenu();
       var pno = parseInt(el.getAttribute("data-th-pno"), 10);
+      var dragPages = getSelectedOrCurrentPages(pno);
       activeDrag = {
         srcPno: pno,
+        dragPages: dragPages,
         pageCount: state.activeDocInfo.page_count,
         el: el,
         startX: e.clientX,
         startY: e.clientY,
         started: false,
         copyMode: Boolean(e.ctrlKey || e.metaKey),
-        insertIdx: pno - 1
+        insertIdx: pno - 1,
+        targetTabId: null,
+        targetTabName: "",
+        targetNewTab: false
       };
     });
 

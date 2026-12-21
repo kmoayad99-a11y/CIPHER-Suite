@@ -149,65 +149,40 @@ def _restore_devmode_from_snapshot(
 
 
 def _load_print_prefs(force: bool = False) -> Dict[str, Any]:
+    """Return session-only in-memory print settings (never reload stale settings from disk across restarts)."""
     global _PRINT_PREFS_LOADED_PATH, _PRINT_PREFS_DATA
     with _CACHE_LOCK:
         path = _PRINT_PREFS_FILE
-        if not force and _PRINT_PREFS_LOADED_PATH == path:
-            return _PRINT_PREFS_DATA
-        data: Dict[str, Any] = {"last_printer": "", "last_print_cfg": {}, "printers": {}}
-        if path and os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    raw = json.load(f)
-                if isinstance(raw, dict):
-                    lp = raw.get("last_printer")
-                    lcfg = raw.get("last_print_cfg")
-                    pr_map = raw.get("printers")
-                    data["last_printer"] = str(lp or "")
-                    clean_lcfg = dict(lcfg) if isinstance(lcfg, dict) else {}
-                    clean_lcfg.pop("copies", None)
-                    clean_lcfg.pop("orientation", None)
-                    clean_lcfg.pop("collate", None)
-                    data["last_print_cfg"] = clean_lcfg
-                    data["printers"] = dict(pr_map) if isinstance(pr_map, dict) else {}
-            except Exception:
-                pass
-        _PRINT_PREFS_DATA = data
-        _PRINT_PREFS_LOADED_PATH = path
-        for pname, pentry in data["printers"].items():
-            if not isinstance(pentry, dict):
-                continue
-            saved_s = pentry.get("settings")
-            saved_ov = pentry.get("app_overrides")
-            if isinstance(saved_s, dict) and pname not in _SETTINGS_CACHE:
-                s_clean = dict(saved_s)
-                s_clean["copies"] = 1
-                s_clean["orientation"] = "auto"
-                s_clean["collate"] = True
-                _SETTINGS_CACHE[pname] = s_clean
-            if isinstance(saved_ov, dict) and pname not in _APP_OVERRIDES_CACHE:
-                ov_clean = dict(saved_ov)
-                ov_clean.pop("copies", None)
-                ov_clean.pop("orientation", None)
-                ov_clean.pop("collate", None)
-                _APP_OVERRIDES_CACHE[pname] = ov_clean
+        if force or _PRINT_PREFS_LOADED_PATH != path:
+            _PRINT_PREFS_DATA = {"last_printer": "", "last_print_cfg": {}, "printers": {}}
+            _PRINT_PREFS_LOADED_PATH = path
+            if path and os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
         return _PRINT_PREFS_DATA
 
 
 def _save_print_prefs_unlocked() -> None:
-    path = _PRINT_PREFS_FILE
-    if not path:
-        return
-    try:
-        parent = os.path.dirname(os.path.abspath(path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp = f"{path}.tmp.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_PRINT_PREFS_DATA, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-    except Exception:
-        pass
+    """Session-only retention: intentionally do not write print settings to disk."""
+    return
+
+
+def reset_session_print_settings() -> None:
+    """Reset all in-memory session printer settings & DEVMODE overrides back to driver defaults."""
+    global _PRINT_PREFS_DATA
+    with _CACHE_LOCK:
+        _DEVMODE_CACHE.clear()
+        _APP_OVERRIDES_CACHE.clear()
+        _SETTINGS_CACHE.clear()
+        _PRINT_PREFS_DATA = {"last_printer": "", "last_print_cfg": {}, "printers": {}}
+        path = _PRINT_PREFS_FILE
+    if path and os.path.isfile(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
 
 
 def _persist_printer_state(

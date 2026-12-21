@@ -1370,35 +1370,12 @@ class TestPdfStudioEngine(unittest.TestCase):
                         self.assertTrue(res_p["ok"])
                         self.assertEqual(res_p["last_printer"], target)
 
-                    self.assertTrue(os.path.isfile(prefs_path))
-                    with open(prefs_path, "r", encoding="utf-8") as f:
-                        disk_prefs = json.load(f)
-                    self.assertEqual(disk_prefs["last_printer"], target)
-                    # Copies, orientation, and collate must NOT be persisted (reset safely to 1 / auto / True)
-                    self.assertNotIn("copies", disk_prefs["last_print_cfg"])
-                    self.assertNotIn("orientation", disk_prefs["last_print_cfg"])
-                    self.assertNotIn("collate", disk_prefs["last_print_cfg"])
-                    self.assertEqual(disk_prefs["printers"][target]["settings"]["copies"], 1)
-                    self.assertEqual(disk_prefs["printers"][target]["settings"]["orientation"], "auto")
-                    self.assertTrue(disk_prefs["printers"][target]["settings"]["collate"])
-                    self.assertEqual(disk_prefs["printers"][target]["devmode"]["copies"], 1)
-                    self.assertNotIn("copies", disk_prefs["printers"][target].get("app_overrides") or {})
-                    self.assertNotIn("orientation", disk_prefs["printers"][target].get("app_overrides") or {})
-                    self.assertNotIn("collate", disk_prefs["printers"][target].get("app_overrides") or {})
-
-                    # Simulate full application restart: clear every in-memory cache!
-                    with printer._CACHE_LOCK:
-                        printer._PRINTERS_CACHE = None
-                        printer._PRINTERS_CACHE_TS = 0.0
-                        printer._DEVMODE_CACHE.clear()
-                        printer._APP_OVERRIDES_CACHE.clear()
-                        printer._SETTINGS_CACHE.clear()
-                        printer._PRINT_PREFS_LOADED_PATH = None
-                        printer._PRINT_PREFS_DATA = {"last_printer": "", "last_print_cfg": {}, "printers": {}}
-
-                    reloaded_list = printer.list_printers(force_refresh=True)
-                    self.assertEqual(reloaded_list["last_printer"], target)
-                    lcfg = reloaded_list["last_print_cfg"]
+                    # 1. Within the same running session (File 1 -> File 2), printer & sheet/booklet settings stay in memory
+                    #    while copies/orientation/collate safely reset to 1 / auto / True, and NOTHING is written to disk.
+                    self.assertFalse(os.path.isfile(prefs_path))
+                    same_session = printer.list_printers(force_refresh=False)
+                    self.assertEqual(same_session["last_printer"], target)
+                    lcfg = same_session["last_print_cfg"]
                     self.assertNotIn("copies", lcfg)
                     self.assertNotIn("orientation", lcfg)
                     self.assertNotIn("collate", lcfg)
@@ -1408,32 +1385,24 @@ class TestPdfStudioEngine(unittest.TestCase):
                     self.assertAlmostEqual(lcfg["paper_w_mm"], 330.0, delta=1.5)
                     self.assertAlmostEqual(lcfg["paper_h_mm"], 487.0, delta=1.5)
 
-                    restored = printer.get_printer_settings(target)["settings"]
-                    self.assertEqual(restored["copies"], 1)
-                    self.assertEqual(restored["orientation"], "auto")
-                    self.assertTrue(restored["collate"])
-                    self.assertAlmostEqual(restored["paper_w_mm"], 330.0, delta=1.5)
-                    self.assertAlmostEqual(restored["paper_h_mm"], 487.0, delta=1.5)
+                    in_mem_s = printer.get_printer_settings(target)["settings"]
+                    self.assertEqual(in_mem_s["copies"], 1)
+                    self.assertEqual(in_mem_s["orientation"], "auto")
+                    self.assertTrue(in_mem_s["collate"])
+                    self.assertAlmostEqual(in_mem_s["paper_w_mm"], 330.0, delta=1.5)
+                    self.assertAlmostEqual(in_mem_s["paper_h_mm"], 487.0, delta=1.5)
 
-                    restored_dm = printer._DEVMODE_CACHE.get(target)
-                    self.assertIsNotNone(restored_dm)
-                    self.assertEqual(int(getattr(restored_dm, "Copies", 1) or 1), 1)
-                    dc_dims = printer._query_devmode_physical_mm(target, restored_dm)
-                    self.assertIsNotNone(dc_dims)
-                    self.assertAlmostEqual(min(dc_dims), 330.0, delta=2.0)
-                    self.assertAlmostEqual(max(dc_dims), 487.0, delta=2.0)
+                    # 2. Closing all files (reset_session_print_settings) OR closing & reopening app resets everything to defaults
+                    printer.reset_session_print_settings()
+                    after_reset = printer.list_printers(force_refresh=True)
+                    self.assertEqual(after_reset["last_printer"], "")
+                    self.assertEqual(after_reset["last_print_cfg"], {})
+                    self.assertNotIn(target, printer._DEVMODE_CACHE)
+                    self.assertNotIn(target, printer._APP_OVERRIDES_CACHE)
 
-                    # Also verify legacy print_prefs.json with stale copies=9, orientation=landscape, collate=False is sanitized on load
-                    disk_prefs["last_print_cfg"]["copies"] = 9
-                    disk_prefs["last_print_cfg"]["orientation"] = "landscape"
-                    disk_prefs["last_print_cfg"]["collate"] = False
-                    disk_prefs["printers"][target]["settings"]["copies"] = 9
-                    disk_prefs["printers"][target]["settings"]["orientation"] = "landscape"
-                    disk_prefs["printers"][target]["settings"]["collate"] = False
-                    disk_prefs["printers"][target]["app_overrides"] = {"copies": 9, "orientation": "landscape", "collate": False}
-                    disk_prefs["printers"][target]["devmode"]["copies"] = 9
+                    # 3. Even if a legacy print_prefs.json existed on disk, a fresh app launch cleans & ignores it
                     with open(prefs_path, "w", encoding="utf-8") as f:
-                        json.dump(disk_prefs, f, ensure_ascii=False, indent=2)
+                        json.dump({"last_printer": target, "last_print_cfg": {"handling_mode": "booklet", "copies": 9}, "printers": {}}, f)
                     with printer._CACHE_LOCK:
                         printer._PRINTERS_CACHE = None
                         printer._PRINTERS_CACHE_TS = 0.0
@@ -1442,15 +1411,14 @@ class TestPdfStudioEngine(unittest.TestCase):
                         printer._SETTINGS_CACHE.clear()
                         printer._PRINT_PREFS_LOADED_PATH = None
                         printer._PRINT_PREFS_DATA = {"last_printer": "", "last_print_cfg": {}, "printers": {}}
-                    sanitized_list = printer.list_printers(force_refresh=True)
-                    self.assertNotIn("copies", sanitized_list["last_print_cfg"])
-                    self.assertNotIn("orientation", sanitized_list["last_print_cfg"])
-                    self.assertNotIn("collate", sanitized_list["last_print_cfg"])
-                    sanitized_settings = printer.get_printer_settings(target)["settings"]
-                    self.assertEqual(sanitized_settings["copies"], 1)
-                    self.assertEqual(sanitized_settings["orientation"], "auto")
-                    self.assertTrue(sanitized_settings["collate"])
-                    self.assertEqual(int(getattr(printer._DEVMODE_CACHE.get(target), "Copies", 1) or 1), 1)
+                    restarted_list = printer.list_printers(force_refresh=True)
+                    self.assertEqual(restarted_list["last_printer"], "")
+                    self.assertEqual(restarted_list["last_print_cfg"], {})
+                    self.assertFalse(os.path.isfile(prefs_path))
+                    fresh_settings = printer.get_printer_settings(target)["settings"]
+                    self.assertEqual(fresh_settings["copies"], 1)
+                    self.assertEqual(fresh_settings["orientation"], "auto")
+                    self.assertTrue(fresh_settings["collate"])
                 finally:
                     with printer._CACHE_LOCK:
                         printer._PRINTERS_CACHE = None

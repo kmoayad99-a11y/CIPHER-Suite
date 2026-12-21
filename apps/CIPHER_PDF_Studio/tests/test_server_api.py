@@ -719,6 +719,109 @@ class TestServerApi(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), "0", f"IShellItemImageFactory failed HR={res.stdout.strip()}")
 
+    def test_in_place_rotate_multiduplicate_tab_transfer_and_printer_reset(self):
+        from engine import printer
+        import pymupdf
+
+        # Ensure clean slate of open docs for this test
+        _, existing = self.req_json("GET", "/api/docs")
+        for d in existing.get("docs", []):
+            self.req_json("DELETE", f"/api/docs/{d['doc_id']}")
+
+        def _upload_pdf(name: str, data: bytes) -> dict:
+            req = Request(
+                f"{self.base}/api/docs/upload",
+                data=data,
+                headers={"X-Filename": name, "Content-Type": "application/pdf"},
+                method="POST",
+            )
+            with urlopen(req, timeout=5) as resp:
+                up = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(up["ok"])
+            return up["doc"]
+
+        # 1. In-place page rotation & content rotation (same doc_id, no new tab, saves directly in same file)
+        p3 = make_sample_pdf([(200.0, 300.0)] * 3, labels=["A1", "A2", "A3"])
+        doc_a = _upload_pdf("file_a.pdf", p3)
+        did_a = doc_a["doc_id"]
+
+        _, rot_pg = self.req_json("POST", f"/api/docs/{did_a}/ops/page-tools", {
+            "action": "rotate", "scope": "custom", "custom_expr": "2", "current_page": 2, "angle": "90",
+        })
+        self.assertTrue(rot_pg["ok"])
+        self.assertEqual(rot_pg["updated_doc"]["doc_id"], did_a)
+        self.assertEqual(rot_pg["updated_doc"]["page_count"], 3)
+        self.assertEqual(len(rot_pg["all_docs"]), 1)
+        self.assertEqual(rot_pg["updated_doc"]["pages"][0]["rotation"], 0)
+        self.assertEqual(rot_pg["updated_doc"]["pages"][1]["rotation"], 90)
+        self.assertEqual(rot_pg["updated_doc"]["pages"][2]["rotation"], 0)
+
+        # Rotate content inside page 1 keeping page 1 dimensions (200x300) unchanged!
+        _, rot_cnt = self.req_json("POST", f"/api/docs/{did_a}/ops/page-tools", {
+            "action": "rotate_content", "scope": "custom", "custom_expr": "1", "current_page": 1, "angle": "90",
+        })
+        self.assertTrue(rot_cnt["ok"])
+        self.assertEqual(rot_cnt["updated_doc"]["doc_id"], did_a)
+        self.assertEqual(rot_cnt["updated_doc"]["page_count"], 3)
+        self.assertAlmostEqual(rot_cnt["updated_doc"]["pages"][0]["width_pt"], 200.0, delta=0.5)
+        self.assertAlmostEqual(rot_cnt["updated_doc"]["pages"][0]["height_pt"], 300.0, delta=0.5)
+
+        # 2. Multi-page selection duplication (selecting pages 1 & 2 duplicates BOTH pages cleanly!)
+        _, dup_multi = self.req_json("POST", f"/api/docs/{did_a}/ops/page-tools", {
+            "action": "duplicate", "scope": "custom", "custom_expr": "1,2", "current_page": 1, "copies": 2, "collate": True,
+        })
+        self.assertTrue(dup_multi["ok"])
+        self.assertEqual(dup_multi["updated_doc"]["page_count"], 5)
+        with urlopen(f"{self.base}/api/docs/{did_a}/pdf", timeout=5) as resp:
+            dup_bytes = resp.read()
+        with pymupdf.open(stream=dup_bytes, filetype="pdf") as od:
+            self.assertEqual([od[i].get_text().strip() for i in range(5)], ["A1", "A2", "A1", "A2", "A3"])
+
+        # 3. Cross-tab page transfer (drag page(s) from File A onto File B's tab + onto "+" for new tab) & tab reorder
+        p1_b = make_sample_pdf([(200.0, 300.0)], labels=["B1"])
+        doc_b = _upload_pdf("file_b.pdf", p1_b)
+        did_b = doc_b["doc_id"]
+
+        _, tr_res = self.req_json("POST", f"/api/docs/{did_a}/ops/transfer-pages", {
+            "target_doc_id": did_b, "pages": [1, 5],
+        })
+        self.assertTrue(tr_res["ok"])
+        self.assertEqual(tr_res["updated_doc"]["doc_id"], did_b)
+        self.assertEqual(tr_res["updated_doc"]["page_count"], 3)
+        self.assertEqual(tr_res["inserted_page"], 2)
+        with urlopen(f"{self.base}/api/docs/{did_b}/pdf", timeout=5) as resp:
+            b_bytes = resp.read()
+        with pymupdf.open(stream=b_bytes, filetype="pdf") as od_b:
+            self.assertEqual([od_b[i].get_text().strip() for i in range(3)], ["B1", "A1", "A3"])
+
+        # Transfer single page to a brand-new standalone tab
+        _, tr_new = self.req_json("POST", f"/api/docs/{did_b}/ops/transfer-pages", {
+            "create_new": True, "pages": [1],
+        })
+        self.assertTrue(tr_new["ok"])
+        self.assertEqual(len(tr_new["created_docs"]), 1)
+        did_c = tr_new["created_docs"][0]["doc_id"]
+        self.assertEqual(tr_new["created_docs"][0]["page_count"], 1)
+
+        # Tab reordering
+        _, reord = self.req_json("POST", "/api/docs/reorder", {"order": [did_c, did_b, did_a]})
+        self.assertEqual([d["doc_id"] for d in reord["all_docs"]], [did_c, did_b, did_a])
+
+        # 4. Printer settings stay active while files remain open, and reset when closing the LAST open file!
+        with printer._CACHE_LOCK:
+            printer._PRINT_PREFS_DATA["last_printer"] = "MockCanon"
+            printer._PRINT_PREFS_DATA["last_print_cfg"] = {"handling_mode": "booklet", "paper_w_mm": 330.0}
+        _, del1 = self.req_json("DELETE", f"/api/docs/{did_c}")
+        self.assertFalse(del1["printer_reset"])
+        self.assertEqual(printer.get_saved_print_prefs()["last_printer"], "MockCanon")
+        _, del2 = self.req_json("DELETE", f"/api/docs/{did_b}")
+        self.assertFalse(del2["printer_reset"])
+        self.assertEqual(printer.get_saved_print_prefs()["last_printer"], "MockCanon")
+        _, del3 = self.req_json("DELETE", f"/api/docs/{did_a}")
+        self.assertTrue(del3["printer_reset"])
+        self.assertEqual(printer.get_saved_print_prefs()["last_printer"], "")
+        self.assertEqual(printer.get_saved_print_prefs()["last_print_cfg"], {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -784,6 +784,19 @@ class DocumentStore:
             dims.append((max(1.0, pw), max(1.0, ph)))
         return dims
 
+    def reorder_docs(self, ordered_ids: List[str]) -> List[Dict]:
+        """Reorder open document tabs cleanly without mutating any document."""
+        with self._lock:
+            new_docs: OrderedDict[str, OpenDocument] = OrderedDict()
+            for did in ordered_ids or []:
+                if did in self._docs and did not in new_docs:
+                    new_docs[did] = self._docs[did]
+            for did, d in self._docs.items():
+                if did not in new_docs:
+                    new_docs[did] = d
+            self._docs = new_docs
+        return self.list_docs()
+
     def extract_pages_fast(self, doc_id: str, pages_1based: List[int]) -> bytes:
         """Extract specific 1-based pages directly from the virtual page plan without materializing the whole PDF."""
         with self._lock:
@@ -807,6 +820,7 @@ class DocumentStore:
             "move": "نقل صفحات",
             "delete": "حذف صفحات",
             "rotate": "تدوير صفحات",
+            "rotate_content": "تدوير المحتوى داخل الصفحة",
             "reorder": "ترتيب صفحات",
             "copy_to": "نسخ صفحة بالسحب",
         }
@@ -896,6 +910,73 @@ class DocumentStore:
                     "affected_count": len(indices),
                     "rotated_indices": rotated_indices,
                 }
+            elif action == "rotate_content":
+                rot_mode = str(cfg.get("angle") or "90").strip().lower()
+                delta = int(float(rot_mode))
+                if delta % 90 != 0:
+                    raise ValueError("زاوية التدوير يجب أن تكون من مضاعفات 90°.")
+                eff_delta = delta % 360
+                index_set = set(indices)
+                new_plan = list(old_plan)
+                rotated_indices = []
+                if eff_delta != 0:
+                    pymupdf_rot = (-eff_delta) % 360
+                    out_rot_doc = pymupdf.open()
+                    new_metas: List[Tuple[int, Dict]] = []
+                    try:
+                        for idx in sorted(index_set):
+                            sp = old_plan[idx]
+                            one_bytes = _materialize_plan({sp.src_id: d.sources[sp.src_id]}, [sp])
+                            with pymupdf.open(stream=one_bytes, filetype="pdf") as tmp_src:
+                                src_pg = tmp_src[0]
+                                vr = src_pg.rect
+                                pw, ph = max(1.0, float(vr.width)), max(1.0, float(vr.height))
+                                rw, rh = (ph, pw) if eff_delta in (90, 270) else (pw, ph)
+                                sc = min(pw / rw, ph / rh)
+                                dw, dh = rw * sc, rh * sc
+                                dx0, dy0 = (pw - dw) / 2.0, (ph - dh) / 2.0
+                                out_pg = out_rot_doc.new_page(width=pw, height=ph)
+                                out_pg.show_pdf_page(
+                                    pymupdf.Rect(dx0, dy0, dx0 + dw, dy0 + dh),
+                                    tmp_src,
+                                    0,
+                                    clip=vr,
+                                    rotate=pymupdf_rot,
+                                )
+                                new_metas.append((idx, _inspect_single_page(out_pg, idx + 1)))
+                        rot_bytes = out_rot_doc.tobytes(garbage=0)
+                    finally:
+                        out_rot_doc.close()
+
+                    new_sid = self._alloc_src_id(d)
+                    d.sources[new_sid] = rot_bytes
+                    new_keys = self._alloc_page_keys(d, len(new_metas))
+                    for pos_i, (idx, nmeta) in enumerate(new_metas):
+                        new_plan[idx] = PageSpec(
+                            key=new_keys[pos_i],
+                            src_id=new_sid,
+                            src_page=pos_i,
+                            rot_delta=0,
+                            meta=nmeta,
+                        )
+                        rotated_indices.append(idx)
+                        if len(warm_thumbs) < 8:
+                            warm_thumbs.append(idx + 1)
+                        if len(warm_pages) < 2:
+                            warm_pages.append(idx + 1)
+
+                self._push_undo_snapshot(d, label_map["rotate_content"])
+                d.page_plan = new_plan
+                d.dirty = True
+                d.revision += 1
+                self._sync_plan_indices(d)
+                info = self.get_doc_info(doc_id)
+                meta_out = {
+                    "action": action,
+                    "new_page_count": len(new_plan),
+                    "affected_count": len(indices),
+                    "rotated_indices": rotated_indices,
+                }
             else:
                 new_order: List[int] = []
                 if action == "duplicate":
@@ -905,7 +986,8 @@ class DocumentStore:
                     if collate and indices == list(range(n_pages)):
                         new_order = list(range(n_pages)) * copies
                     elif collate:
-                        new_order = list(range(n_pages)) + list(indices) * (copies - 1)
+                        ins_pos = max(indices) + 1
+                        new_order = list(range(ins_pos)) + list(indices) * (copies - 1) + list(range(ins_pos, n_pages))
                     else:
                         for idx in range(n_pages):
                             rep = copies if idx in index_set else 1
@@ -944,11 +1026,17 @@ class DocumentStore:
                         raise ValueError("ترتيب الصفحات غير مكتمل أو يحتوي على تكرار.")
                     new_order = order
                 elif action == "copy_to":
-                    src_p = max(1, min(n_pages, int(cfg.get("src_page") or cfg.get("current_page") or 1)))
-                    src_idx = src_p - 1
-                    ins_idx = max(0, min(n_pages, int(cfg.get("insert_index") if cfg.get("insert_index") is not None else src_p)))
+                    raw_src_pages = cfg.get("src_pages")
+                    if isinstance(raw_src_pages, list) and raw_src_pages:
+                        src_idxs = [int(p) - 1 for p in raw_src_pages if 1 <= int(p) <= n_pages]
+                    else:
+                        src_p = max(1, min(n_pages, int(cfg.get("src_page") or cfg.get("current_page") or 1)))
+                        src_idxs = [src_p - 1]
+                    if not src_idxs:
+                        raise ValueError("لم يتم تحديد صفحات صالحة للنسخ.")
+                    ins_idx = max(0, min(n_pages, int(cfg.get("insert_index") if cfg.get("insert_index") is not None else (src_idxs[-1] + 1))))
                     new_order = list(range(n_pages))
-                    new_order.insert(ins_idx, src_idx)
+                    new_order[ins_idx:ins_idx] = src_idxs
                 elif action == "delete":
                     del_set = set(indices)
                     new_order = [i for i in range(n_pages) if i not in del_set]
