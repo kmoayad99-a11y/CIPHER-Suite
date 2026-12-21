@@ -245,6 +245,7 @@
     var curSheet = sheets[sIdx];
     if (!curSheet) return;
 
+    var itemRot = ((layout.item_rotate != null ? layout.item_rotate : (layout.rotate_item_90 ? 90 : 0)) % 360 + 360) % 360;
     var cells = curSheet.cells || [];
     var cellRects = [];
     for (var i = 0; i < cells.length; i++) {
@@ -263,10 +264,14 @@
       ctx.rect(rx, ry, rw, rh);
       ctx.clip();
       if (img && img.complete && img.naturalWidth > 0) {
-        if (layout.rotate_item_90) {
+        if (itemRot === 90 || itemRot === 180 || itemRot === 270) {
           ctx.translate(rx + rw / 2, ry + rh / 2);
-          ctx.rotate(Math.PI / 2);
-          ctx.drawImage(img, -rh / 2, -rw / 2, rh, rw);
+          ctx.rotate((itemRot * Math.PI) / 180);
+          if (itemRot === 90 || itemRot === 270) {
+            ctx.drawImage(img, -rh / 2, -rw / 2, rh, rw);
+          } else {
+            ctx.drawImage(img, -rw / 2, -rh / 2, rw, rh);
+          }
         } else {
           ctx.drawImage(img, rx, ry, rw, rh);
         }

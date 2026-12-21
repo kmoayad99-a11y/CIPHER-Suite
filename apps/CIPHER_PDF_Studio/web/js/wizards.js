@@ -377,6 +377,8 @@
     var activeStep = 1;
     var previewSheetIdx = 0;
     var lastLayout = null;
+    var itemRotate = 0;
+    var repeatCount = 0;
     var sheetOpts = buildSheetSelectOptions(ctx.presets, "digital_sheet");
 
     var defaultGap = ctx.unit === "mm" ? 0 : 0;
@@ -399,7 +401,24 @@
             '<h4>خيارات الإنشاء والمقاس</h4>' +
             '<label class="check-row"><input id="gr-new-doc" type="checkbox" checked /> إنشاء مستند جديد بدلاً من تعديل الملف الحالي</label>' +
             '<label class="check-row"><input id="gr-trim-unused" type="checkbox" /> إزالة الفراغ الزائد حول أطراف الشيت بعد الرص (Trim)</label>' +
-            '<label class="check-row"><input id="gr-rotate-90" type="checkbox" /> تدوير التصميم 90° داخل الشيت</label>' +
+            (!isNup ? (
+              '<div class="field-row" style="margin-top:4px"><label>عدد الحبات في الشيت</label>' +
+                '<div class="inline-inline" style="flex-wrap:wrap;gap:6px">' +
+                  '<button type="button" class="qty-pill active" data-gr-qty="0">ملء الشيت (تلقائي)</button>' +
+                  '<button type="button" class="qty-pill" data-gr-qty="1">حبة واحدة فقط (1)</button>' +
+                  '<input id="gr-repeat-count" type="number" min="0" step="1" value="0" title="0 = ملء الشيت تلقائياً، أو اكتب عدداً محدداً" style="width:74px" />' +
+                '</div>' +
+                '<span id="gr-qty-hint" class="hint-mini">0 = ملء الشيت بالكامل، أو اختر «حبة واحدة فقط» لوضع نسخة واحدة في الشيت.</span>' +
+              '</div>'
+            ) : "") +
+            '<div class="field-row" style="margin-top:4px"><label>تدوير الشكل داخل الصفحة (بدون تدوير الشيت)</label>' +
+              '<div class="inline-inline" style="flex-wrap:wrap;gap:6px">' +
+                '<button type="button" class="qty-pill active" data-gr-rot="0">0°</button>' +
+                '<button type="button" class="qty-pill" data-gr-rot="90">↻ 90° يمين</button>' +
+                '<button type="button" class="qty-pill" data-gr-rot="180">180°</button>' +
+                '<button type="button" class="qty-pill" data-gr-rot="270">↺ 270° يسار</button>' +
+              '</div>' +
+            '</div>' +
             '<div class="field-row" style="margin-top:4px"><label>التحكم بمقاس الصفحات</label>' +
               '<div class="radio-stack">' +
                 '<label class="radio-row"><input type="radio" name="gr-scale" value="no" checked /> لا، ضع الصفحات بالحجم الفعلي الكامل 100%</label>' +
@@ -485,6 +504,8 @@
           '<div class="prev-header">' +
             '<span>نافذة عرض التكرار المباشرة</span>' +
             '<div class="inline-inline">' +
+              '<button type="button" id="gr-rot-ccw" class="tb-icon-btn" title="تدوير الشكل 90° يسار داخل الصفحة">↺</button>' +
+              '<button type="button" id="gr-rot-cw" class="tb-icon-btn" title="تدوير الشكل 90° يمين داخل الصفحة">↻</button>' +
               '<button type="button" id="gr-prev-dec" data-prev-nav="dec" class="tb-icon-btn" title="الشيت السابق (سهم يمين / أعلى)">◀</button>' +
               '<span id="gr-prev-lbl">شيت 1</span>' +
               '<button type="button" id="gr-prev-inc" data-prev-nav="inc" class="tb-icon-btn" title="الشيت التالي (سهم يسار / أسفل)">▶</button>' +
@@ -522,7 +543,9 @@
         mode: mode,
         create_new: document.getElementById("gr-new-doc").checked,
         trim_unused: document.getElementById("gr-trim-unused").checked,
-        rotate_item_90: document.getElementById("gr-rotate-90").checked,
+        item_rotate: itemRotate,
+        rotate_item_90: (itemRotate === 90 || itemRotate === 270),
+        repeat_count: isNup ? 0 : repeatCount,
         allow_scale: document.querySelector('input[name="gr-scale"]:checked').value === "yes",
         use_margins: useM,
         advanced_margins: adv,
@@ -584,8 +607,17 @@
       var totS = Math.max(1, lastLayout.total_sheets || 1);
       previewSheetIdx = Math.max(0, Math.min(totS - 1, previewSheetIdx));
       document.getElementById("gr-prev-lbl").textContent = "شيت " + (previewSheetIdx + 1) + " / " + totS;
-      document.getElementById("gr-st-grid").textContent = lastLayout.cols + " أعمدة × " + lastLayout.rows + " صفوف";
-      document.getElementById("gr-st-cnt").textContent = lastLayout.pages_per_sheet + " / " + lastLayout.total_placed;
+      var rotTag = lastLayout.item_rotate ? (" • " + lastLayout.item_rotate + "°") : "";
+      document.getElementById("gr-st-grid").textContent = (
+        !isNup && lastLayout.repeat_count === 1
+          ? "حبة واحدة (1×1)"
+          : (lastLayout.cols + " أعمدة × " + lastLayout.rows + " صفوف")
+      ) + rotTag;
+      document.getElementById("gr-st-cnt").textContent = (
+        !isNup && lastLayout.repeat_count > 0 && lastLayout.capacity_per_sheet
+          ? (lastLayout.pages_per_sheet + " (سعة الشيت " + lastLayout.capacity_per_sheet + ")")
+          : (lastLayout.pages_per_sheet + " / " + lastLayout.total_placed)
+      );
       document.getElementById("gr-st-scale").textContent = totS + " شيت • " + lastLayout.scale_pct + "%";
       global.StudioPreviews.drawGridPreview(
         canvas,
@@ -623,6 +655,50 @@
           document.getElementById("gr-btn-finish").disabled = true;
         });
       }, 70);
+    }
+
+    function setItemRotate(deg) {
+      itemRotate = ((parseInt(deg, 10) || 0) % 360 + 360) % 360;
+      document.querySelectorAll('[data-gr-rot]').forEach(function (b) {
+        b.classList.toggle("active", parseInt(b.getAttribute("data-gr-rot"), 10) === itemRotate);
+      });
+      refreshPreview();
+    }
+
+    function setRepeatCount(val, syncInput) {
+      repeatCount = Math.max(0, parseInt(val || "0", 10) || 0);
+      var inp = document.getElementById("gr-repeat-count");
+      if (inp && syncInput !== false) inp.value = String(repeatCount);
+      document.querySelectorAll('[data-gr-qty]').forEach(function (b) {
+        b.classList.toggle("active", parseInt(b.getAttribute("data-gr-qty"), 10) === repeatCount);
+      });
+      var hint = document.getElementById("gr-qty-hint");
+      if (hint) {
+        if (repeatCount === 1) {
+          hint.textContent = "وضع حبة واحدة فقط من التصميم داخل الشيت (مع إمكانية التدوير وعلامات القص).";
+        } else if (repeatCount > 1) {
+          hint.textContent = "سيتم وضع " + repeatCount + " حبات فقط في الشيت (بحسب سعة الشيت المتاحة).";
+        } else {
+          hint.textContent = "0 = ملء الشيت بالكامل، أو اختر «حبة واحدة فقط» لوضع نسخة واحدة في الشيت.";
+        }
+      }
+      refreshPreview();
+    }
+
+    document.querySelectorAll('[data-gr-rot]').forEach(function (b) {
+      b.addEventListener("click", function () { setItemRotate(this.getAttribute("data-gr-rot")); });
+    });
+    document.getElementById("gr-rot-ccw").addEventListener("click", function () { setItemRotate(itemRotate + 270); });
+    document.getElementById("gr-rot-cw").addEventListener("click", function () { setItemRotate(itemRotate + 90); });
+    if (!isNup) {
+      document.querySelectorAll('[data-gr-qty]').forEach(function (b) {
+        b.addEventListener("click", function () { setRepeatCount(this.getAttribute("data-gr-qty"), true); });
+      });
+      var qtyInp = document.getElementById("gr-repeat-count");
+      if (qtyInp) {
+        qtyInp.addEventListener("input", function () { setRepeatCount(this.value, false); });
+        qtyInp.addEventListener("change", function () { setRepeatCount(this.value, true); });
+      }
     }
 
     document.querySelectorAll('[data-gstep]').forEach(function (b) {

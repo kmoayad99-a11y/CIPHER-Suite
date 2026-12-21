@@ -412,8 +412,19 @@ def create_booklet(pdf_bytes: bytes, opts: Optional[Dict] = None) -> Tuple[List[
 # 2 & 3. Step & Repeat + Make N-Up Shared Grid Solver & Renderer
 # ---------------------------------------------------------------------------
 
+def _normalize_item_rotate(cfg: Dict) -> int:
+    raw = cfg.get("item_rotate")
+    if raw is None:
+        return 90 if cfg.get("rotate_item_90") else 0
+    try:
+        snapped = int(round(float(raw) / 90.0) * 90) % 360
+    except (TypeError, ValueError):
+        return 0
+    return snapped if snapped in (0, 90, 180, 270) else 0
+
+
 def _resolve_grid_sheet_and_margins(
-    item_w: float, item_h: float, cfg: Dict
+    item_w: float, item_h: float, cfg: Dict, repeat_count: int = 0
 ) -> Tuple[float, float, float, float, float, float, float, float]:
     raw_sw = cfg.get("sheet_w_pt")
     raw_sh = cfg.get("sheet_h_pt")
@@ -451,10 +462,14 @@ def _resolve_grid_sheet_and_margins(
     if orient == "wide":
         return long_s, short_s, m_top, m_bot, m_left, m_right, gap_h, gap_v
 
-    # "best_fit": compare tall vs wide capacity (ignoring scale when count wins; fill ratio on tie)
+    # "best_fit": compare tall vs wide capacity (or single-piece fit ratio when repeat_count == 1)
     def eval_orient(sw: float, sh: float):
         aw = max(1.0, sw - m_left - m_right)
         ah = max(1.0, sh - m_top - m_bot)
+        if repeat_count == 1:
+            ratio = min(aw / max(1.0, item_w), ah / max(1.0, item_h))
+            fits = 1 if (allow_scale or ratio >= 1.0 - 1e-4) else 0
+            return (fits, ratio, sw, sh)
         if allow_scale:
             c = max_cols_req if max_cols_req > 0 else max(1, int(math.floor((aw + gap_h + 1e-4) / max(1.0, item_w + gap_h))))
             r = max_rows_req if max_rows_req > 0 else max(1, int(math.floor((ah + gap_v + 1e-4) / max(1.0, item_h + gap_v))))
@@ -491,15 +506,22 @@ def compute_grid_layout(pdf_bytes: bytes, mode: str = "step_repeat", opts: Optio
     ref_w = max(w for w, _ in page_boxes)
     ref_h = max(h for _, h in page_boxes)
 
-    rotate_item_90 = False
-    if cfg.get("rotate_item_90"):
-        rotate_item_90 = True
+    item_rotate = _normalize_item_rotate(cfg)
+    rotate_item_90 = item_rotate in (90, 270)
+    if rotate_item_90:
         eff_item_w, eff_item_h = ref_h, ref_w
     else:
         eff_item_w, eff_item_h = ref_w, ref_h
 
+    repeat_count = 0
+    if gmode == "step_repeat":
+        try:
+            repeat_count = max(0, int(cfg.get("repeat_count") or 0))
+        except (TypeError, ValueError):
+            repeat_count = 0
+
     sw, sh, m_top, m_bot, m_left, m_right, gap_h, gap_v = _resolve_grid_sheet_and_margins(
-        eff_item_w, eff_item_h, cfg
+        eff_item_w, eff_item_h, cfg, repeat_count=repeat_count
     )
     avail_w = max(1.0, sw - m_left - m_right)
     avail_h = max(1.0, sh - m_top - m_bot)
@@ -507,23 +529,56 @@ def compute_grid_layout(pdf_bytes: bytes, mode: str = "step_repeat", opts: Optio
     allow_scale = bool(cfg.get("allow_scale", False))
     max_cols_req = max(0, int(cfg.get("max_cols") or 0))
     max_rows_req = max(0, int(cfg.get("max_rows") or 0))
+    flow = (cfg.get("flow") or "ltr_rows").strip().lower()
 
     if allow_scale:
-        cols = max_cols_req if max_cols_req > 0 else max(1, int(math.floor((avail_w + gap_h + 1e-4) / max(1.0, eff_item_w + gap_h))))
-        rows = max_rows_req if max_rows_req > 0 else max(1, int(math.floor((avail_h + gap_v + 1e-4) / max(1.0, eff_item_h + gap_v))))
-        cell_max_w = max(1.0, (avail_w - max(0, cols - 1) * gap_h) / cols)
-        cell_max_h = max(1.0, (avail_h - max(0, rows - 1) * gap_v) / rows)
-        scale = min(cell_max_w / max(1.0, eff_item_w), cell_max_h / max(1.0, eff_item_h))
+        if gmode == "step_repeat" and repeat_count > 0:
+            max_c_lim = max_cols_req if max_cols_req > 0 else repeat_count
+            max_r_lim = max_rows_req if max_rows_req > 0 else repeat_count
+            target_count = min(repeat_count, max_c_lim * max_r_lim)
+            best_choice = None
+            for cand_c in range(1, min(max_c_lim, target_count) + 1):
+                cand_r = math.ceil(target_count / cand_c)
+                if cand_r > max_r_lim:
+                    continue
+                cmw = max(1.0, (avail_w - max(0, cand_c - 1) * gap_h) / cand_c)
+                cmh = max(1.0, (avail_h - max(0, cand_r - 1) * gap_v) / cand_r)
+                cand_sc = min(cmw / max(1.0, eff_item_w), cmh / max(1.0, eff_item_h))
+                key = (cand_sc, -(cand_c * cand_r - target_count))
+                if best_choice is None or key > best_choice[0]:
+                    best_choice = (key, cand_c, cand_r, cand_sc)
+            _, cols, rows, scale = best_choice
+            cap_total = target_count
+        else:
+            cols = max_cols_req if max_cols_req > 0 else max(1, int(math.floor((avail_w + gap_h + 1e-4) / max(1.0, eff_item_w + gap_h))))
+            rows = max_rows_req if max_rows_req > 0 else max(1, int(math.floor((avail_h + gap_v + 1e-4) / max(1.0, eff_item_h + gap_v))))
+            cell_max_w = max(1.0, (avail_w - max(0, cols - 1) * gap_h) / cols)
+            cell_max_h = max(1.0, (avail_h - max(0, rows - 1) * gap_v) / rows)
+            scale = min(cell_max_w / max(1.0, eff_item_w), cell_max_h / max(1.0, eff_item_h))
+            cap_total = cols * rows
+            target_count = cap_total
         cell_w = eff_item_w * scale
         cell_h = eff_item_h * scale
     else:
         scale = 1.0
         cols_fit = int(math.floor((avail_w + gap_h + 1e-4) / max(1.0, eff_item_w + gap_h)))
         rows_fit = int(math.floor((avail_h + gap_v + 1e-4) / max(1.0, eff_item_h + gap_v)))
-        cols = cols_fit if max_cols_req == 0 else min(cols_fit, max_cols_req)
-        rows = rows_fit if max_rows_req == 0 else min(rows_fit, max_rows_req)
-        cols = max(0, cols)
-        rows = max(0, rows)
+        cap_cols = max(0, cols_fit if max_cols_req == 0 else min(cols_fit, max_cols_req))
+        cap_rows = max(0, rows_fit if max_rows_req == 0 else min(rows_fit, max_rows_req))
+        if cap_cols == 0 or cap_rows == 0:
+            raise ValueError("مقاس الشيت المختار أصغر من مقاس الصفحة الحالية بدون تصغير (Scale).")
+        cap_total = cap_cols * cap_rows
+        if gmode == "step_repeat" and repeat_count > 0:
+            target_count = min(repeat_count, cap_total)
+            if flow == "top_to_bottom":
+                rows = min(cap_rows, target_count)
+                cols = min(cap_cols, math.ceil(target_count / rows))
+            else:
+                cols = min(cap_cols, target_count)
+                rows = min(cap_rows, math.ceil(target_count / cols))
+        else:
+            cols, rows = cap_cols, cap_rows
+            target_count = cap_total
         cell_w = eff_item_w
         cell_h = eff_item_h
 
@@ -558,9 +613,6 @@ def compute_grid_layout(pdf_bytes: bytes, mode: str = "step_repeat", opts: Optio
         out_sw = sw
         out_sh = sh
 
-    # Slot ordering per sheet
-    flow = (cfg.get("flow") or ("ltr_rows" if gmode == "n_up" else "ltr_rows")).strip().lower()
-
     def build_slot_coords(is_back_sheet: bool = False) -> List[Tuple[int, int, float, float]]:
         slots = []
         if flow == "top_to_bottom":
@@ -576,12 +628,12 @@ def compute_grid_layout(pdf_bytes: bytes, mode: str = "step_repeat", opts: Optio
                     slots.append((r, c))
         return [(r, c, gx0 + c * (cell_w + gap_h), gy0 + r * (cell_h + gap_v)) for r, c in slots]
 
-    pages_per_sheet = cols * rows
+    pages_per_sheet = target_count if gmode == "step_repeat" else (cols * rows)
     sheets_out: List[Dict] = []
 
     if gmode == "step_repeat":
         for src_idx in range(n_pages):
-            coords = build_slot_coords(False)
+            coords = build_slot_coords(False)[:target_count]
             cells = [
                 {
                     "row": r,
@@ -628,10 +680,12 @@ def compute_grid_layout(pdf_bytes: bytes, mode: str = "step_repeat", opts: Optio
                 sheets_out.append({"sheet": s_i + 1, "cells": cells})
 
     total_placed = sum(len(s["cells"]) for s in sheets_out)
-    layout_label = (
-        f"شيت واحد ({cols}×{rows})" if len(sheets_out) == 1
-        else f"{cols} أعمدة × {rows} صفوف"
-    )
+    if gmode == "step_repeat" and pages_per_sheet == 1:
+        layout_label = "حبة واحدة (1×1)"
+    elif len(sheets_out) == 1:
+        layout_label = f"شيت واحد ({cols}×{rows})"
+    else:
+        layout_label = f"{cols} أعمدة × {rows} صفوف"
     return {
         "mode": gmode,
         "sheet_w_pt": round(out_sw, 3),
@@ -641,9 +695,12 @@ def compute_grid_layout(pdf_bytes: bytes, mode: str = "step_repeat", opts: Optio
         "cols": cols,
         "rows": rows,
         "pages_per_sheet": pages_per_sheet,
+        "capacity_per_sheet": cap_total,
+        "repeat_count": repeat_count,
         "total_placed": total_placed,
         "total_sheets": len(sheets_out),
         "scale_pct": round(scale * 100.0, 1),
+        "item_rotate": item_rotate,
         "rotate_item_90": rotate_item_90,
         "cell_w_pt": round(cell_w, 3),
         "cell_h_pt": round(cell_h, 3),
@@ -657,7 +714,6 @@ def compute_grid_layout(pdf_bytes: bytes, mode: str = "step_repeat", opts: Optio
 
 
 def _render_grid_pdf(pdf_bytes: bytes, layout: Dict, opts: Dict) -> bytes:
-    scale = float(layout["scale_pct"]) / 100.0
     gap_h = float(layout["gap_h_pt"])
     gap_v = float(layout["gap_v_pt"])
     m = layout["margins_pt"]
@@ -665,7 +721,9 @@ def _render_grid_pdf(pdf_bytes: bytes, layout: Dict, opts: Dict) -> bytes:
     sh = float(layout["sheet_h_pt"])
     cols = int(layout["cols"])
     rows = int(layout["rows"])
-    rot_item = 90 if layout["rotate_item_90"] else 0
+    item_rotate = int(layout.get("item_rotate", 90 if layout.get("rotate_item_90") else 0)) % 360
+    # PyMuPDF show_pdf_page rotates CCW, whereas item_rotate is visual CW matching Canvas ctx.rotate
+    pymupdf_rot = (-item_rotate) % 360
 
     add_crops = bool(opts.get("add_crop_marks", False))
     add_frames = bool(opts.get("add_frames", False))
@@ -690,29 +748,44 @@ def _render_grid_pdf(pdf_bytes: bytes, layout: Dict, opts: Dict) -> bytes:
                 trim_rect, bl, bt, br, bb = _clip_for_placement(src_pg, allow_bleed=True)
                 cw = x1 - x0
                 ch = y1 - y0
-                if rot_item == 0:
-                    eff_sc = min(cw / max(1.0, float(trim_rect.width)), ch / max(1.0, float(trim_rect.height)))
-                else:
+                if item_rotate in (90, 270):
                     eff_sc = min(cw / max(1.0, float(trim_rect.height)), ch / max(1.0, float(trim_rect.width)))
+                else:
+                    eff_sc = min(cw / max(1.0, float(trim_rect.width)), ch / max(1.0, float(trim_rect.height)))
 
-                # Bleed room on this sheet slot (half the gap between neighbors, full margin at sheet edge)
                 room_l = m["left"] if c_idx == 0 else gap_h / 2.0
                 room_r = m["right"] if c_idx == cols - 1 else gap_h / 2.0
                 room_t = m["top"] if r_idx == 0 else gap_v / 2.0
                 room_b = m["bottom"] if r_idx == rows - 1 else gap_v / 2.0
+                inv_sc = 1.0 / max(1e-4, eff_sc)
 
-                if rot_item == 0:
-                    eb_l = min(bl, room_l / max(1e-4, eff_sc))
-                    eb_r = min(br, room_r / max(1e-4, eff_sc))
-                    eb_t = min(bt, room_t / max(1e-4, eff_sc))
-                    eb_b = min(bb, room_b / max(1e-4, eff_sc))
-                    clip_r = pymupdf.Rect(trim_rect.x0 - eb_l, trim_rect.y0 - eb_t, trim_rect.x1 + eb_r, trim_rect.y1 + eb_b)
-                    dest_r = pymupdf.Rect(x0 - eb_l * eff_sc, y0 - eb_t * eff_sc, x1 + eb_r * eff_sc, y1 + eb_b * eff_sc)
+                if item_rotate == 90:
+                    eb_b = min(bb, room_l * inv_sc)
+                    eb_l = min(bl, room_t * inv_sc)
+                    eb_t = min(bt, room_r * inv_sc)
+                    eb_r = min(br, room_b * inv_sc)
+                    dest_r = pymupdf.Rect(x0 - eb_b * eff_sc, y0 - eb_l * eff_sc, x1 + eb_t * eff_sc, y1 + eb_r * eff_sc)
+                elif item_rotate == 180:
+                    eb_r = min(br, room_l * inv_sc)
+                    eb_b = min(bb, room_t * inv_sc)
+                    eb_l = min(bl, room_r * inv_sc)
+                    eb_t = min(bt, room_b * inv_sc)
+                    dest_r = pymupdf.Rect(x0 - eb_r * eff_sc, y0 - eb_b * eff_sc, x1 + eb_l * eff_sc, y1 + eb_t * eff_sc)
+                elif item_rotate == 270:
+                    eb_t = min(bt, room_l * inv_sc)
+                    eb_r = min(br, room_t * inv_sc)
+                    eb_b = min(bb, room_r * inv_sc)
+                    eb_l = min(bl, room_b * inv_sc)
+                    dest_r = pymupdf.Rect(x0 - eb_t * eff_sc, y0 - eb_r * eff_sc, x1 + eb_b * eff_sc, y1 + eb_l * eff_sc)
                 else:
-                    clip_r = trim_rect
-                    dest_r = pymupdf.Rect(x0, y0, x1, y1)
+                    eb_l = min(bl, room_l * inv_sc)
+                    eb_t = min(bt, room_t * inv_sc)
+                    eb_r = min(br, room_r * inv_sc)
+                    eb_b = min(bb, room_b * inv_sc)
+                    dest_r = pymupdf.Rect(x0 - eb_l * eff_sc, y0 - eb_t * eff_sc, x1 + eb_r * eff_sc, y1 + eb_b * eff_sc)
+                clip_r = pymupdf.Rect(trim_rect.x0 - eb_l, trim_rect.y0 - eb_t, trim_rect.x1 + eb_r, trim_rect.y1 + eb_b)
 
-                out_pg.show_pdf_page(dest_r, src_doc, src_idx, clip=clip_r, rotate=rot_item)
+                out_pg.show_pdf_page(dest_r, src_doc, src_idx, clip=clip_r, rotate=pymupdf_rot)
 
             if add_frames and cell_rects:
                 draw_page_frames(out_pg, cell_rects, line_width_pt=0.45)

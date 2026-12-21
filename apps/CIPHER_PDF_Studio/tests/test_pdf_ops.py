@@ -159,6 +159,171 @@ class TestPdfStudioEngine(unittest.TestCase):
         self.assertAlmostEqual(meta_trim["sheet_w_cm"], 27.0, delta=0.1)
         self.assertAlmostEqual(meta_trim["sheet_h_cm"], 10.0, delta=0.1)
 
+    def test_03b_step_and_repeat_single_piece_and_4way_rotation(self):
+        card = make_sample_pdf([(9.0 * PT_PER_CM, 5.0 * PT_PER_CM)], labels=["ONE-PIECE"])
+
+        # 1. Single piece ("حبة واحدة فقط") centered on wide digital sheet with crop marks
+        out_one, meta_one = pdf_ops.step_and_repeat(
+            card,
+            {
+                "sheet_w_pt": 33.0 * PT_PER_CM,
+                "sheet_h_pt": 48.7 * PT_PER_CM,
+                "orientation": "wide",
+                "repeat_count": 1,
+                "allow_scale": False,
+                "use_margins": True,
+                "edge_margin_pt": 0.5 * PT_PER_CM,
+                "gap_pt": 0.2 * PT_PER_CM,
+                "add_crop_marks": True,
+                "align": "center",
+            },
+        )
+        self.assertEqual(meta_one["cols"], 1)
+        self.assertEqual(meta_one["rows"], 1)
+        self.assertEqual(meta_one["pages_per_sheet"], 1)
+        self.assertEqual(meta_one["total_placed"], 1)
+        self.assertEqual(meta_one["repeat_count"], 1)
+        self.assertGreaterEqual(meta_one["capacity_per_sheet"], 30)
+        self.assertEqual(len(meta_one["sheets"][0]["cells"]), 1)
+        r = meta_one["sheets"][0]["cells"][0]["rect"]
+        self.assertAlmostEqual((r[0] + r[2]) / 2.0, meta_one["sheet_w_pt"] / 2.0, delta=0.5)
+        self.assertAlmostEqual((r[1] + r[3]) / 2.0, meta_one["sheet_h_pt"] / 2.0, delta=0.5)
+        with pymupdf.open(stream=out_one, filetype="pdf") as od:
+            self.assertEqual(len(od), 1)
+            self.assertIn("ONE-PIECE", od[0].get_text())
+            self.assertGreater(len(od[0].get_drawings()), 0)
+
+        # Single piece + allow_scale=True scales the single item cleanly to fit sheet
+        _out_sc, meta_sc = pdf_ops.step_and_repeat(
+            card,
+            {
+                "sheet_w_pt": 21.0 * PT_PER_CM,
+                "sheet_h_pt": 29.7 * PT_PER_CM,
+                "orientation": "wide",
+                "repeat_count": 1,
+                "allow_scale": True,
+                "use_margins": False,
+            },
+        )
+        self.assertEqual(meta_sc["pages_per_sheet"], 1)
+        self.assertGreater(meta_sc["scale_pct"], 250.0)
+
+        # Single piece + best_fit picks tall sheet for portrait artwork
+        portrait = make_sample_pdf([(20.0 * PT_PER_CM, 30.0 * PT_PER_CM)], labels=["PORT"])
+        _out_bf, meta_bf = pdf_ops.step_and_repeat(
+            portrait,
+            {
+                "sheet_w_pt": 33.0 * PT_PER_CM,
+                "sheet_h_pt": 48.7 * PT_PER_CM,
+                "orientation": "best_fit",
+                "repeat_count": 1,
+                "allow_scale": False,
+                "use_margins": False,
+            },
+        )
+        self.assertLess(meta_bf["sheet_w_pt"], meta_bf["sheet_h_pt"])
+
+        # Exact custom count (3 and 7 pieces)
+        _out_3, meta_3 = pdf_ops.step_and_repeat(
+            card,
+            {
+                "sheet_w_pt": 33.0 * PT_PER_CM,
+                "sheet_h_pt": 48.7 * PT_PER_CM,
+                "orientation": "wide",
+                "repeat_count": 3,
+                "allow_scale": False,
+                "use_margins": False,
+            },
+        )
+        self.assertEqual(meta_3["pages_per_sheet"], 3)
+        self.assertEqual(len(meta_3["sheets"][0]["cells"]), 3)
+        self.assertEqual((meta_3["cols"], meta_3["rows"]), (3, 1))
+
+        _out_7, meta_7 = pdf_ops.step_and_repeat(
+            card,
+            {
+                "sheet_w_pt": 33.0 * PT_PER_CM,
+                "sheet_h_pt": 48.7 * PT_PER_CM,
+                "orientation": "wide",
+                "repeat_count": 7,
+                "allow_scale": False,
+                "use_margins": False,
+            },
+        )
+        self.assertEqual(meta_7["pages_per_sheet"], 7)
+        self.assertEqual(len(meta_7["sheets"][0]["cells"]), 7)
+        self.assertEqual((meta_7["cols"], meta_7["rows"]), (5, 2))
+
+        # 2. Pixel-verified 4-way CW rotation parity (0/90/180/270) across source /Rotate 0 & 90
+        def quad_label(rgb):
+            rv, gv, bv = rgb
+            if rv > 200 and gv < 50 and bv < 50:
+                return "RED"
+            if rv < 50 and gv > 200 and bv < 50:
+                return "GRN"
+            if rv < 50 and gv < 50 and bv > 200:
+                return "BLU"
+            if rv > 200 and gv > 200 and bv < 50:
+                return "YEL"
+            return str(rgb)
+
+        def sample_quads(pg):
+            pix = pg.get_pixmap(dpi=72)
+            pw, ph = pix.width, pix.height
+            return (
+                quad_label(pix.pixel(pw // 4, ph // 4)),
+                quad_label(pix.pixel(3 * pw // 4, ph // 4)),
+                quad_label(pix.pixel(pw // 4, 3 * ph // 4)),
+                quad_label(pix.pixel(3 * pw // 4, 3 * ph // 4)),
+            )
+
+        for src_rot in (0, 90):
+            sdoc = pymupdf.open()
+            sp = sdoc.new_page(width=200, height=100)
+            sp.draw_rect(pymupdf.Rect(0, 0, 100, 50), fill=(1, 0, 0), color=None)
+            sp.draw_rect(pymupdf.Rect(100, 0, 200, 50), fill=(0, 1, 0), color=None)
+            sp.draw_rect(pymupdf.Rect(0, 50, 100, 100), fill=(0, 0, 1), color=None)
+            sp.draw_rect(pymupdf.Rect(100, 50, 200, 100), fill=(1, 1, 0), color=None)
+            sp.set_rotation(src_rot)
+            v_tl, v_tr, v_bl, v_br = sample_quads(sp)
+            src_w, src_h = float(sp.rect.width), float(sp.rect.height)
+            s_bytes = sdoc.tobytes()
+            sdoc.close()
+
+            expected_map = {
+                0: (v_tl, v_tr, v_bl, v_br),
+                90: (v_bl, v_tl, v_br, v_tr),
+                180: (v_br, v_bl, v_tr, v_tl),
+                270: (v_tr, v_br, v_tl, v_bl),
+            }
+            for deg, exp_quads in expected_map.items():
+                out_r, meta_r = pdf_ops.step_and_repeat(
+                    s_bytes,
+                    {
+                        "sheet_w_pt": 500,
+                        "sheet_h_pt": 500,
+                        "repeat_count": 1,
+                        "item_rotate": deg,
+                        "trim_unused": True,
+                        "use_margins": False,
+                    },
+                )
+                self.assertEqual(meta_r["item_rotate"], deg)
+                self.assertEqual(meta_r["rotate_item_90"], deg in (90, 270))
+                exp_w, exp_h = (src_h, src_w) if deg in (90, 270) else (src_w, src_h)
+                self.assertAlmostEqual(meta_r["cell_w_pt"], exp_w, delta=0.5)
+                self.assertAlmostEqual(meta_r["cell_h_pt"], exp_h, delta=0.5)
+                with pymupdf.open(stream=out_r, filetype="pdf") as od:
+                    self.assertEqual(sample_quads(od[0]), exp_quads, f"Mismatch for src_rot={src_rot}, deg={deg}")
+
+        # Legacy boolean rotate_item_90=True stays backward compatible (maps to item_rotate=90)
+        _out_leg, meta_leg = pdf_ops.step_and_repeat(
+            card,
+            {"sheet_w_pt": 33.0 * PT_PER_CM, "sheet_h_pt": 48.7 * PT_PER_CM, "rotate_item_90": True},
+        )
+        self.assertEqual(meta_leg["item_rotate"], 90)
+        self.assertTrue(meta_leg["rotate_item_90"])
+
     def test_04_make_n_up_flows_including_cut_and_stack(self):
         # 8 A5 pages imposed 4-up onto 33 x 48.7 cm wide sheet -> 2 sheets
         a5 = (14.8 * PT_PER_CM, 21.0 * PT_PER_CM)
