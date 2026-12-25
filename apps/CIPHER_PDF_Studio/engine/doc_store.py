@@ -7,6 +7,7 @@ import concurrent.futures
 from dataclasses import dataclass, field
 import os
 import threading
+import time
 import uuid
 from typing import Dict, List, Optional, Tuple
 
@@ -246,6 +247,56 @@ def _materialize_plan(sources: Dict[str, bytes], plan: List[PageSpec]) -> bytes:
                 pass
 
 
+def _win_long_path(path: str) -> str:
+    """Add Windows extended-length prefix when path nears MAX_PATH so deep Arabic/OneDrive paths always open."""
+    if os.name != "nt" or not path:
+        return path
+    abs_p = os.path.abspath(path)
+    if abs_p.startswith("\\\\?\\") or len(abs_p) < 240:
+        return abs_p
+    if abs_p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_p[2:]
+    return "\\\\?\\" + abs_p
+
+
+def _read_file_bytes_with_retry(path: str, retries: int = 5) -> bytes:
+    """Read file bytes with brief retries for transient locks (WhatsApp/Chrome/Defender/OneDrive on double-click)."""
+    read_p = _win_long_path(path)
+    last_err: Optional[Exception] = None
+    for attempt in range(max(1, retries)):
+        try:
+            with open(read_p, "rb") as f:
+                data = f.read()
+            if data:
+                return data
+            last_err = ValueError(f"الملف فارغ (0 بايت): {os.path.basename(path)}")
+        except (PermissionError, OSError) as exc:
+            last_err = exc
+        if attempt + 1 < retries:
+            time.sleep(0.12 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
+    raise FileNotFoundError(f"الملف غير موجود: {path}")
+
+
+def _open_pymupdf_pdf_bytes(raw: bytes) -> Tuple[pymupdf.Document, bytes]:
+    """Open PDF bytes with PyMuPDF, tolerating stray leading bytes before %PDF- and empty-password owner locks."""
+    try:
+        doc = pymupdf.open(stream=raw, filetype="pdf")
+    except Exception:
+        hdr_idx = raw.find(b"%PDF-", 0, 2048)
+        if hdr_idx > 0:
+            trimmed = raw[hdr_idx:]
+            doc = pymupdf.open(stream=trimmed, filetype="pdf")
+            raw = trimmed
+        else:
+            raise
+    if doc.needs_pass and not doc.authenticate(""):
+        doc.close()
+        raise ValueError("ملف PDF محمي بكلمة مرور — يرجى فك الحماية أولاً.")
+    return doc, raw
+
+
 class DocumentStore:
     """In-memory multi-tab PDF manager with virtual page plan, parallel handle pools, Undo/Redo, and byte-bounded cache."""
 
@@ -458,10 +509,9 @@ class DocumentStore:
             return out
 
     def open_file(self, path: str) -> Dict:
-        if not path or not os.path.exists(path):
+        if not path or not os.path.exists(_win_long_path(path)):
             raise FileNotFoundError(f"الملف غير موجود: {path}")
-        with open(path, "rb") as f:
-            raw = f.read()
+        raw = _read_file_bytes_with_retry(path)
         abs_p = os.path.abspath(path)
         name = os.path.basename(abs_p)
         from .pdf_ops import image_bytes_to_pdf_bytes, is_image_filename
@@ -470,11 +520,9 @@ class DocumentStore:
             stem = os.path.splitext(name)[0] or "image"
             return self.create_from_bytes(f"{stem}.pdf", pdf_raw, source_path=None, dirty=True)
 
-        test_doc = pymupdf.open(stream=raw, filetype="pdf")
+        test_doc, raw = _open_pymupdf_pdf_bytes(raw)
         pooled = False
         try:
-            if test_doc.is_encrypted:
-                raise ValueError("ملف PDF محمي بكلمة مرور — يرجى فك الحماية أولاً.")
             pc = len(test_doc)
             if pc == 0:
                 raise ValueError("ملف PDF فارغ ولا يحتوي على صفحات.")
@@ -1589,12 +1637,13 @@ class DocumentStore:
         """Store an uploaded auxiliary PDF buffer (used by Merge / Insert) without opening a tab."""
         if not raw:
             raise ValueError("الملف المرفوع فارغ.")
-        with pymupdf.open(stream=raw, filetype="pdf") as test_doc:
-            if test_doc.is_encrypted:
-                raise ValueError("ملف PDF محمي بكلمة مرور — يرجى فك الحماية أولاً.")
+        test_doc, raw = _open_pymupdf_pdf_bytes(raw)
+        try:
             page_count = len(test_doc)
             if page_count == 0:
                 raise ValueError("ملف PDF فارغ ولا يحتوي على صفحات.")
+        finally:
+            test_doc.close()
         clean_name = os.path.basename(str(name or "uploaded.pdf").strip()) or "uploaded.pdf"
         if not clean_name.lower().endswith(".pdf"):
             clean_name += ".pdf"

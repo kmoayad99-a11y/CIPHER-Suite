@@ -24,8 +24,10 @@ from engine import pdf_ops, printer, win_assoc
 from engine.doc_store import DocumentStore
 from engine.units import (
     delete_custom_sheet,
+    get_ui_prefs,
     list_sheet_presets,
     save_custom_sheet,
+    save_ui_prefs,
 )
 
 if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
@@ -50,10 +52,12 @@ class StudioHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.store = store
         self.on_shutdown = on_shutdown
-        self.last_heartbeat = time.time()
+        self.started_at = time.time()
+        self.last_heartbeat = self.started_at
         self.has_client_ping = False
         self.external_open_seq: int = 0
         self.external_open_doc_id: Optional[str] = None
+        self.startup_warnings: list[str] = []
         self.dialog_open_count: int = 0
         self.jobs: Dict[str, Dict[str, Any]] = {}
         self.jobs_lock = threading.Lock()
@@ -449,7 +453,22 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         elif mime.startswith("text/") or "javascript" in mime:
             mime = f"{mime}; charset=utf-8"
         with open(full_path, "rb") as f:
-            self._send_bytes(HTTPStatus.OK, mime, f.read())
+            data = f.read()
+        if clean.lower() == "index.html":
+            try:
+                saved_theme = get_ui_prefs().get("theme", "dark")
+                if saved_theme == "light":
+                    html_txt = data.decode("utf-8")
+                    html_txt = html_txt.replace('data-theme="dark"', 'data-theme="light"', 1)
+                    html_txt = html_txt.replace(
+                        'id="btn-theme-toggle" class="tb-icon-btn" title="تبديل المظهر (داكن / فاتح)">☀️',
+                        'id="btn-theme-toggle" class="tb-icon-btn" title="تبديل المظهر (داكن / فاتح)">🌙',
+                        1,
+                    )
+                    data = html_txt.encode("utf-8")
+            except Exception:
+                pass
+        self._send_bytes(HTTPStatus.OK, mime, data)
 
     def do_GET(self) -> None:
         self._body_consumed = False
@@ -460,15 +479,21 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             store: DocumentStore = self.server.store
 
             if path == "/api/health":
+                now_t = time.time()
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "ok": True,
                         "docs_count": len(store.list_docs()),
                         "has_client_ping": bool(self.server.has_client_ping),
-                        "last_heartbeat_age": round(max(0.0, time.time() - self.server.last_heartbeat), 2),
+                        "last_heartbeat_age": round(max(0.0, now_t - self.server.last_heartbeat), 2),
+                        "uptime_sec": round(max(0.0, now_t - getattr(self.server, "started_at", now_t)), 2),
                     },
                 )
+                return
+
+            if path == "/api/prefs/ui":
+                self._send_json(HTTPStatus.OK, {"ok": True, "prefs": get_ui_prefs()})
                 return
 
             if path == "/api/presets/sheets":
@@ -494,9 +519,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/docs":
+                warnings = list(self.server.startup_warnings)
+                self.server.startup_warnings.clear()
                 self._send_json(
                     HTTPStatus.OK,
-                    {"ok": True, "docs": store.list_docs(), "recent": store.list_recent_files()},
+                    {
+                        "ok": True,
+                        "docs": store.list_docs(),
+                        "recent": store.list_recent_files(),
+                        "warnings": warnings,
+                    },
                 )
                 return
 
@@ -626,14 +658,25 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/heartbeat":
                 self.server.last_heartbeat = time.time()
                 self.server.has_client_ping = True
+                warnings = list(self.server.startup_warnings)
+                if warnings:
+                    self.server.startup_warnings.clear()
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "ok": True,
                         "external_open_seq": self.server.external_open_seq,
                         "external_open_doc_id": self.server.external_open_doc_id,
+                        "doc_ids": [d["doc_id"] for d in store.list_docs()],
+                        "warnings": warnings,
                     },
                 )
+                return
+
+            if path == "/api/prefs/ui":
+                body = self._read_json()
+                saved = save_ui_prefs(body)
+                self._send_json(HTTPStatus.OK, {"ok": True, "prefs": saved})
                 return
 
             if path == "/api/system/set-default-pdf":
@@ -750,11 +793,27 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/docs/open-path":
                 body = self._read_json()
                 paths = body.get("paths") or ([body["path"]] if body.get("path") else [])
-                opened = [store.open_file(p) for p in paths if p]
-                if body.get("external") and opened:
+                is_ext = bool(body.get("external"))
+                opened = []
+                errors = []
+                for p in paths:
+                    if not p:
+                        continue
+                    try:
+                        opened.append(store.open_file(p))
+                    except Exception as exc:
+                        if not is_ext:
+                            raise
+                        errors.append(f"تعذر فتح «{os.path.basename(str(p))}»: {exc}")
+                if is_ext and errors:
+                    self.server.startup_warnings.extend(errors)
+                if is_ext and opened:
                     self.server.external_open_seq += 1
                     self.server.external_open_doc_id = opened[-1]["doc_id"]
-                self._send_json(HTTPStatus.OK, {"ok": True, "docs": opened, "all_docs": store.list_docs()})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "docs": opened, "errors": errors, "all_docs": store.list_docs()},
+                )
                 return
 
             if path == "/api/docs/upload":

@@ -130,6 +130,9 @@ def _prompt_and_relaunch(app_dir: str, app_name: str, new_ver: str, stage: str) 
     pyw = os.path.join(parent, "runtime", "pythonw.exe")
     app_py = os.path.join(app_dir, "app.py")
     payload = os.path.join(stage, "payload")
+    # Preserve any CLI file arguments (e.g. double-clicked PDF) across the update relaunch
+    fwd_args = " ".join(f'"{a}"' for a in sys.argv[1:] if a and not str(a).startswith("--") and os.path.isfile(str(a)))
+    launch_line = f'start "" "{pyw}" "{app_py}"' + (f" {fwd_args}" if fwd_args else "")
     cmd_path = os.path.join(tempfile.gettempdir(), f"cipher_apply_{os.getpid()}.cmd")
     script = (
         "@echo off\r\n"
@@ -139,11 +142,20 @@ def _prompt_and_relaunch(app_dir: str, app_name: str, new_ver: str, stage: str) 
         "if not errorlevel 1 (timeout /t 1 /nobreak >NUL & goto wait)\r\n"
         f"robocopy \"{payload}\" \"{app_dir}\" /E /IS /IT /NFL /NDL /NJH /NJS /NC /NS /NP >NUL\r\n"
         f"rmdir /S /Q \"{stage}\" 2>NUL\r\n"
-        f"start \"\" \"{pyw}\" \"{app_py}\"\r\n"
+        f"{launch_line}\r\n"
         "del /F /Q \"%~f0\" 2>NUL\r\n"
     )
     with open(cmd_path, "w", encoding="utf-8") as fh:
         fh.write(script)
+    # Remove own instance.json before abrupt os._exit(0) so relaunched process starts cleanly
+    try:
+        inst_p = os.path.join(os.path.expanduser("~"), ".printshop_pdf_studio", "instance.json")
+        if os.path.isfile(inst_p):
+            with open(inst_p, "r", encoding="utf-8") as inf:
+                if int(json.load(inf).get("pid") or -1) == os.getpid():
+                    os.remove(inst_p)
+    except Exception:
+        pass
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     subprocess.Popen(["cmd.exe", "/c", cmd_path], creationflags=flags, close_fds=True)
     os._exit(0)

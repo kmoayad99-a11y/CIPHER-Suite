@@ -169,6 +169,71 @@ def delete_custom_sheet(preset_id: str, store_path: Optional[str] = None) -> boo
         return True
 
 
+_UI_PREFS_LOCK = threading.Lock()
+
+
+def _ui_prefs_path(store_path: Optional[str] = None) -> str:
+    if store_path:
+        return store_path
+    return os.path.join(os.path.expanduser("~"), ".printshop_pdf_studio", "ui_prefs.json")
+
+
+def get_ui_prefs(store_path: Optional[str] = None) -> Dict:
+    """Load persisted UI preferences (theme) from user profile so they survive refreshes, restarts & updates."""
+    path = _ui_prefs_path(store_path)
+    out = {"theme": "dark"}
+    with _UI_PREFS_LOCK:
+        if not os.path.isfile(path):
+            return out
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                t = str(raw.get("theme") or "dark").strip().lower()
+                if t in ("dark", "light"):
+                    out["theme"] = t
+        except Exception:
+            pass
+    return out
+
+
+def save_ui_prefs(updates: Optional[Dict], store_path: Optional[str] = None) -> Dict:
+    """Persist UI preferences atomically to %USERPROFILE%\\.printshop_pdf_studio\\ui_prefs.json."""
+    path = _ui_prefs_path(store_path)
+    upd = updates or {}
+    with _UI_PREFS_LOCK:
+        cur = {"theme": "dark"}
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict) and str(raw.get("theme") or "").lower() in ("dark", "light"):
+                    cur["theme"] = str(raw["theme"]).lower()
+            except Exception:
+                pass
+        if "theme" in upd:
+            t = str(upd.get("theme") or "").strip().lower()
+            if t in ("dark", "light"):
+                cur["theme"] = t
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(cur, f, ensure_ascii=False, indent=2)
+                f.flush()
+            os.replace(tmp_path, path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+        return dict(cur)
+
+
 def resolve_single_page_expr(expr: str | int, total_pages: int) -> int:
     """Resolve 1-based page expression ('3', 'LAST', 'LAST-1', etc.) clamped to [0, total_pages]."""
     if total_pages <= 0:

@@ -10,12 +10,105 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.parse import quote, unquote, urlparse
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 import webbrowser
 
 PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".printshop_pdf_studio", "browser_profile")
 INSTANCE_FILE = os.path.join(os.path.expanduser("~"), ".printshop_pdf_studio", "instance.json")
+LAUNCH_LOG_FILE = os.path.join(os.path.expanduser("~"), ".printshop_pdf_studio", "launch.log")
+
+_SUPPORTED_CLI_EXTS = (".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif")
+_BROWSER_PROC_NAMES = ("msedge.exe", "chrome.exe", "brave.exe", "opera.exe", "firefox.exe", "vivaldi.exe")
+# Bypass any Windows VPN/system proxy when talking to our local 127.0.0.1 server
+_LOCAL_OPENER = build_opener(ProxyHandler({}))
+
+
+def _log_launch(msg: str) -> None:
+    try:
+        os.makedirs(os.path.dirname(LAUNCH_LOG_FILE), exist_ok=True)
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(LAUNCH_LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] pid={os.getpid()} {msg}\n")
+    except Exception:
+        pass
+
+
+def _win_long_path(path: str) -> str:
+    if os.name != "nt" or not path:
+        return path
+    abs_p = os.path.abspath(path)
+    if abs_p.startswith("\\\\?\\") or len(abs_p) < 240:
+        return abs_p
+    if abs_p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_p[2:]
+    return "\\\\?\\" + abs_p
+
+
+def _is_supported_file(path: str) -> bool:
+    if not path:
+        return False
+    low = path.lower()
+    if not low.endswith(_SUPPORTED_CLI_EXTS):
+        return False
+    return os.path.isfile(path) or os.path.isfile(_win_long_path(path))
+
+
+def _normalize_cli_candidate(raw: str) -> str:
+    clean = str(raw or "").strip().strip('"').strip("'").strip()
+    if clean.lower().startswith("file:///"):
+        clean = unquote(urlparse(clean).path).lstrip("/").replace("/", "\\")
+    return clean
+
+
+def _extract_cli_file_paths(args: list[str]) -> list[str]:
+    """Parse PDF/image paths from CLI args, handling quotes, file:// URIs, >260-char paths, and unquoted spaces."""
+    out: list[str] = []
+    unmatched: list[str] = []
+    for raw_arg in args:
+        if str(raw_arg or "").startswith("--"):
+            continue
+        cand = _normalize_cli_candidate(raw_arg)
+        if _is_supported_file(cand):
+            ap = os.path.abspath(cand)
+            if ap not in out:
+                out.append(ap)
+        elif cand:
+            unmatched.append(cand)
+    # Recover paths split on spaces if an external shell command invoked us with unquoted %1
+    if unmatched:
+        joined = _normalize_cli_candidate(" ".join(unmatched))
+        if _is_supported_file(joined):
+            ap = os.path.abspath(joined)
+            if ap not in out:
+                out.append(ap)
+    return out
+
+
+def _hwnd_process_basename(hwnd: int) -> str:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        pid = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        hproc = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not hproc:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            size = wintypes.DWORD(512)
+            if ctypes.windll.kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value).lower()
+        finally:
+            ctypes.windll.kernel32.CloseHandle(hproc)
+    except Exception:
+        pass
+    return ""
 
 
 def _find_app_window_hwnd() -> int:
@@ -35,8 +128,10 @@ def _find_app_window_hwnd() -> int:
                 if n > 0:
                     title = buf.value
                     if "CIPHER PDF Studio" in title or "PrintShop PDF Studio" in title:
-                        found[0] = int(hwnd)
-                        return False
+                        proc_nm = _hwnd_process_basename(int(hwnd))
+                        if (not proc_nm) or (proc_nm in _BROWSER_PROC_NAMES):
+                            found[0] = int(hwnd)
+                            return False
             except Exception:
                 pass
             return True
@@ -71,7 +166,7 @@ def _cleanup_dead_instance(base_url: str = "") -> None:
     if base_url:
         try:
             req = Request(base_url + "/api/shutdown", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
-            with urlopen(req, timeout=0.4) as r:
+            with _LOCAL_OPENER.open(req, timeout=0.6) as r:
                 r.read()
         except Exception:
             pass
@@ -83,7 +178,7 @@ def _cleanup_dead_instance(base_url: str = "") -> None:
 
 
 def _try_forward_to_running_instance(pdf_paths: list[str]) -> bool:
-    """If an instance is genuinely alive with a visible window, forward CLI PDF paths and focus it."""
+    """If an instance is genuinely alive (or just finishing startup), forward CLI PDF paths and focus it."""
     if not os.path.isfile(INSTANCE_FILE):
         return False
     base = ""
@@ -95,7 +190,7 @@ def _try_forward_to_running_instance(pdf_paths: list[str]) -> bool:
             _cleanup_dead_instance("")
             return False
         base = f"http://127.0.0.1:{port}"
-        with urlopen(Request(base + "/api/health", method="GET"), timeout=0.8) as resp:
+        with _LOCAL_OPENER.open(Request(base + "/api/health", method="GET"), timeout=1.5) as resp:
             if resp.status != 200:
                 _cleanup_dead_instance("")
                 return False
@@ -106,8 +201,12 @@ def _try_forward_to_running_instance(pdf_paths: list[str]) -> bool:
 
         has_window = _has_visible_app_window()
         hb_age = float(health.get("last_heartbeat_age", 999.0))
-        client_alive = bool(health.get("has_client_ping", False)) and hb_age <= 120.0
-        if not (has_window or client_alive):
+        uptime = float(health.get("uptime_sec", 999.0))
+        has_ping = bool(health.get("has_client_ping", False))
+        # Active client pings every 1.5s; also never kill a fresh instance whose browser is still starting (<10s)
+        client_alive = has_ping and hb_age <= 5.0
+        just_started = (not has_ping) and uptime < 10.0
+        if not (has_window or client_alive or just_started):
             _cleanup_dead_instance(base)
             return False
 
@@ -119,13 +218,30 @@ def _try_forward_to_running_instance(pdf_paths: list[str]) -> bool:
                 headers={"Content-Type": "application/json; charset=utf-8"},
                 method="POST",
             )
-            with urlopen(req, timeout=5.0) as open_resp:
-                open_resp.read()
-        if not _focus_existing_window():
-            _cleanup_dead_instance(base)
-            return False
-        return True
-    except Exception:
+            try:
+                with _LOCAL_OPENER.open(req, timeout=15.0) as open_resp:
+                    open_resp.read()
+            except HTTPError as he:
+                _log_launch(f"Forward open-path HTTP {he.code} for {pdf_paths}")
+                if has_window or client_alive:
+                    _focus_existing_window()
+                    return True
+                return False
+
+        if just_started and not has_window:
+            for _ in range(15):
+                if _focus_existing_window():
+                    return True
+                time.sleep(0.15)
+            return True
+        if _focus_existing_window():
+            return True
+        if client_alive:
+            return True
+        _cleanup_dead_instance(base)
+        return False
+    except Exception as exc:
+        _log_launch(f"Forward check failed ({exc}); launching fresh instance")
         _cleanup_dead_instance("")
         return False
 
@@ -316,13 +432,15 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
 
-    from engine.pdf_ops import is_image_filename
+    # Apply any staged GitHub update BEFORE importing engine/server so modules never mix old & new versions
+    try:
+        import cipher_updater
+        _base_dir = os.path.dirname(os.path.abspath(__file__))
+        cipher_updater.apply_pending_update(_base_dir)
+    except Exception:
+        pass
 
-    pdf_paths: list[str] = []
-    for raw_arg in args:
-        clean = str(raw_arg or "").strip().strip('"')
-        if clean and (clean.lower().endswith(".pdf") or is_image_filename(clean)) and os.path.isfile(clean):
-            pdf_paths.append(os.path.abspath(clean))
+    pdf_paths = _extract_cli_file_paths(args)
 
     if pdf_paths and _try_forward_to_running_instance(pdf_paths):
         return 0
@@ -330,17 +448,20 @@ def main() -> int:
     try:
         import cipher_updater
         _base_dir = os.path.dirname(os.path.abspath(__file__))
-        cipher_updater.apply_pending_update(_base_dir)
         cipher_updater.start_background_update_check(_base_dir, delay_sec=4.0)
     except Exception:
         pass
 
-    # Ensure Windows Explorer PDF thumbnail preview handler stays registered after installs/auto-updates
-    try:
-        from engine import win_assoc as _wa
-        threading.Thread(target=_wa.ensure_pdf_thumbnail_handler, daemon=True, name="CipherPdfThumbReg").start()
-    except Exception:
-        pass
+    # Keep Windows Explorer shell open command ("%1") & PDF thumbnail handler intact after installs/updates
+    def _ensure_shell_hooks() -> None:
+        try:
+            from engine import win_assoc as _wa
+            _wa.ensure_pdf_open_command()
+            _wa.ensure_pdf_thumbnail_handler()
+        except Exception:
+            pass
+
+    threading.Thread(target=_ensure_shell_hooks, daemon=True, name="CipherPdfShellReg").start()
 
     from build_icon import generate_app_icons
     from server import APP_DIR, create_server
@@ -355,17 +476,19 @@ def main() -> int:
     stop_event = threading.Event()
     server = create_server("127.0.0.1", 0, on_shutdown=stop_event.set)
     port = server.server_address[1]
-    _write_instance_file(port)
 
-    # Pre-open any PDF files passed via command line or Open With
+    # Pre-open any PDF/image files passed via double-click or Open With BEFORE writing instance.json & launching UI
     for fp in pdf_paths:
         try:
             server.store.open_file(fp)
-        except Exception:
-            pass
+        except Exception as exc:
+            err_msg = f"تعذر فتح «{os.path.basename(fp)}»: {exc}"
+            server.startup_warnings.append(err_msg)
+            _log_launch(f"Startup open_file failed for {fp}: {exc}")
 
     srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
     srv_thread.start()
+    _write_instance_file(port)
 
     url = f"http://127.0.0.1:{port}/"
     browser_exe = _find_app_browser()
@@ -382,6 +505,8 @@ def main() -> int:
                     "--window-size=1460,920",
                     "--no-first-run",
                     "--no-default-browser-check",
+                    "--noerrdialogs",
+                    "--disable-session-crashed-bubble",
                     "--disable-background-timer-throttling",
                     "--disable-renderer-backgrounding",
                     "--disable-backgrounding-occluded-windows",

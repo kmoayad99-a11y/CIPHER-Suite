@@ -199,6 +199,56 @@ def register_pdf_association(exe_path: Optional[str] = None) -> Dict:
     }
 
 
+def ensure_pdf_open_command() -> Dict:
+    """Ensure our HKCU shell open commands always pass '"%1"' and point to this live installation."""
+    if os.name != "nt":
+        return {"ok": False, "changed": False}
+    try:
+        import winreg
+
+        exe = resolve_app_exe_path(None)
+        app_script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app.py")
+        use_pythonw = False
+        if not exe and os.path.isfile(app_script):
+            py_cand = os.path.abspath(sys.executable)
+            pyw_cand = os.path.join(os.path.dirname(py_cand), "pythonw.exe")
+            exe = pyw_cand if os.path.isfile(pyw_cand) else py_cand
+            use_pythonw = True
+        if not exe:
+            return {"ok": False, "changed": False}
+
+        want_cmd = f'"{exe}" "{app_script}" "%1"' if use_pythonw else f'"{exe}" "%1"'
+        hkcu = winreg.HKEY_CURRENT_USER
+        exe_name = os.path.basename(exe)
+        changed = False
+
+        # Repair PrintShopPDFStudio.PDF command if missing/stale or lacking "%1"
+        prog_cmd_key = rf"Software\Classes\{PROG_ID}\shell\open\command"
+        cur_prog_cmd = _read_reg_str(hkcu, prog_cmd_key, "")
+        if cur_prog_cmd and cur_prog_cmd != want_cmd:
+            _reg_set(hkcu, prog_cmd_key, "", winreg.REG_SZ, want_cmd)
+            changed = True
+
+        # Repair Applications\<exe_name> only when it already belongs to our app (or pythonw inside CIPHER)
+        app_cmd_key = rf"Software\Classes\Applications\{exe_name}\shell\open\command"
+        cur_app_cmd = _read_reg_str(hkcu, app_cmd_key, "")
+        is_our_app_cmd = (
+            not cur_app_cmd
+            or "app.py" in cur_app_cmd.lower()
+            or "cipher" in cur_app_cmd.lower()
+            or "printshop" in cur_app_cmd.lower()
+        )
+        if is_our_app_cmd and cur_app_cmd != want_cmd:
+            _reg_set(hkcu, app_cmd_key, "", winreg.REG_SZ, want_cmd)
+            changed = True
+
+        if changed:
+            _notify_shell_assoc_changed(refresh_cache=False)
+        return {"ok": True, "changed": changed, "command": want_cmd}
+    except Exception as exc:
+        return {"ok": False, "changed": False, "error": str(exc)}
+
+
 def _find_bundled_thumb_dll(exe_path: Optional[str] = None) -> str:
     app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     candidates = []

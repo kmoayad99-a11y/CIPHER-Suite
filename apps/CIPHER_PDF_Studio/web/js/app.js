@@ -13,7 +13,7 @@
     viewMode: "single",
     showBoxes: false,
     unit: "cm",
-    theme: "dark",
+    theme: (document.documentElement && document.documentElement.getAttribute("data-theme") === "light") ? "light" : "dark",
     presets: [],
     recent: [],
     searchHits: null,
@@ -2092,10 +2092,27 @@
     return Promise.resolve();
   }
 
+  function applyTheme(themeName, persist) {
+    var norm = (String(themeName || "").toLowerCase() === "light") ? "light" : "dark";
+    state.theme = norm;
+    document.documentElement.setAttribute("data-theme", norm);
+    var btn = $("btn-theme-toggle");
+    if (btn) btn.textContent = norm === "dark" ? "☀️" : "🌙";
+    if (persist) {
+      api("POST", "/api/prefs/ui", { theme: norm }).catch(function () {});
+    }
+  }
+
+  function showStartupWarnings(warnings) {
+    if (!Array.isArray(warnings) || warnings.length === 0) return;
+    showToast(warnings.join(" • "), "err");
+  }
+
   function syncDocsList(selectId) {
     return api("GET", "/api/docs").then(function (r) {
       state.docs = r.docs || [];
       state.recent = r.recent || [];
+      if (r.warnings && r.warnings.length > 0) showStartupWarnings(r.warnings);
       renderRecentFiles();
       if (selectId) state.activeDocId = selectId;
       else if (state.activeDocId && !state.docs.some(function (d) { return d.doc_id === state.activeDocId; })) {
@@ -2902,6 +2919,7 @@
   }
 
   var heartbeatFailures = 0;
+  var heartbeatSyncInFlight = false;
 
   function sendHeartbeat() {
     fetch("/api/heartbeat", { method: "POST" })
@@ -2909,13 +2927,27 @@
       .then(function (r) {
         if (!r || typeof r.external_open_seq !== "number") return;
         heartbeatFailures = 0;
+        if (r.warnings && r.warnings.length > 0) showStartupWarnings(r.warnings);
+        var srvIds = Array.isArray(r.doc_ids) ? r.doc_ids : [];
+        var missingFromUi = (pendingMutationCount === 0) && srvIds.some(function (id) {
+          return !state.docs.some(function (d) { return d.doc_id === id; });
+        });
         if (lastExternalOpenSeq === null) {
           lastExternalOpenSeq = r.external_open_seq;
+          if (missingFromUi && srvIds.length > 0 && !heartbeatSyncInFlight) {
+            heartbeatSyncInFlight = true;
+            syncDocsList(r.external_open_doc_id || srvIds[srvIds.length - 1]).finally(function () {
+              heartbeatSyncInFlight = false;
+            });
+          }
           return;
         }
-        if (r.external_open_seq > lastExternalOpenSeq) {
-          lastExternalOpenSeq = r.external_open_seq;
-          syncDocsList(r.external_open_doc_id || null);
+        if ((r.external_open_seq > lastExternalOpenSeq || (missingFromUi && srvIds.length > 0)) && !heartbeatSyncInFlight) {
+          var nextSeq = r.external_open_seq;
+          heartbeatSyncInFlight = true;
+          syncDocsList(r.external_open_doc_id || (srvIds.length > 0 ? srvIds[srvIds.length - 1] : null))
+            .then(function () { lastExternalOpenSeq = nextSeq; })
+            .finally(function () { heartbeatSyncInFlight = false; });
         }
       })
       .catch(function () {
@@ -3134,9 +3166,7 @@
     });
 
     $("btn-theme-toggle").addEventListener("click", function () {
-      state.theme = state.theme === "dark" ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", state.theme);
-      this.textContent = state.theme === "dark" ? "☀️" : "🌙";
+      applyTheme(state.theme === "dark" ? "light" : "dark", true);
     });
 
     $("btn-search-go").addEventListener("click", runSearch);
@@ -3690,9 +3720,15 @@
 
   document.addEventListener("DOMContentLoaded", function () {
     initBindings();
+    applyTheme(state.theme, false);
     Promise.all([
+      api("GET", "/api/prefs/ui").then(function (r) {
+        if (r && r.prefs && r.prefs.theme) applyTheme(r.prefs.theme, false);
+      }).catch(function () {}),
       api("GET", "/api/presets/sheets").then(function (r) { state.presets = r.presets || []; }),
-      syncDocsList()
+      syncDocsList().catch(function () {
+        return new Promise(function (resolve) { setTimeout(resolve, 400); }).then(function () { return syncDocsList(); });
+      })
     ]).catch(function (e) { showToast("خطأ بالتهيئة: " + e.message, "err"); });
     sendHeartbeat();
     setTimeout(function () {

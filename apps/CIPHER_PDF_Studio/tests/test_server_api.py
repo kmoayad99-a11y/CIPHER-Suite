@@ -822,6 +822,88 @@ class TestServerApi(unittest.TestCase):
         self.assertEqual(printer.get_saved_print_prefs()["last_printer"], "")
         self.assertEqual(printer.get_saved_print_prefs()["last_print_cfg"], {})
 
+    def test_double_click_cli_recovery_startup_forward_and_persistent_theme(self):
+        import app as studio_app
+        from engine import units as units_mod
+
+        # 1. CLI path extraction handles quoted paths, file:// URIs, unquoted space-split args, and >260 char paths
+        pdf_b = make_sample_pdf([(200.0, 300.0)], labels=["DCLICK_OK"])
+        with tempfile.TemporaryDirectory(prefix="dc_test_") as td:
+            spaced_dir = os.path.join(td, "مجلد فيه مسافات")
+            os.makedirs(spaced_dir, exist_ok=True)
+            spaced_pdf = os.path.join(spaced_dir, "ملف خفيف (1).pdf")
+            with open(spaced_pdf, "wb") as fh:
+                fh.write(pdf_b)
+
+            self.assertEqual(studio_app._extract_cli_file_paths([f'"{spaced_pdf}"']), [os.path.abspath(spaced_pdf)])
+            uri_arg = "file:///" + spaced_pdf.replace("\\", "/")
+            self.assertEqual(studio_app._extract_cli_file_paths([uri_arg]), [os.path.abspath(spaced_pdf)])
+            # Unquoted %1 split on spaces
+            self.assertEqual(studio_app._extract_cli_file_paths(spaced_pdf.split(" ")), [os.path.abspath(spaced_pdf)])
+
+            # Leading stray bytes before %PDF- still open cleanly
+            dirty_pdf = os.path.join(td, "bom_prefix.pdf")
+            with open(dirty_pdf, "wb") as fh:
+                fh.write(b"\xef\xbb\xbf   " + pdf_b)
+            _, up_bom = self.req_json("POST", "/api/docs/open-path", {"paths": [dirty_pdf], "external": True})
+            self.assertTrue(up_bom["ok"])
+            self.assertEqual(len(up_bom["docs"]), 1)
+            self.req_json("DELETE", f"/api/docs/{up_bom['docs'][0]['doc_id']}")
+
+            # 2. Forwarding to a freshly starting instance (before browser window appears) does NOT kill it
+            inst_path = os.path.join(td, "instance_start.json")
+            stop_ev = threading.Event()
+            srv = create_server("127.0.0.1", 0, on_shutdown=stop_ev.set)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                with open(inst_path, "w", encoding="utf-8") as fh:
+                    json.dump({"port": port, "pid": os.getpid()}, fh)
+                with (
+                    mock.patch.object(studio_app, "INSTANCE_FILE", inst_path),
+                    mock.patch.object(studio_app, "_has_visible_app_window", return_value=False),
+                    mock.patch.object(studio_app, "_focus_existing_window", return_value=True),
+                ):
+                    fwd_ok = studio_app._try_forward_to_running_instance([spaced_pdf])
+                self.assertTrue(fwd_ok)
+                self.assertFalse(stop_ev.is_set())
+                self.assertEqual(len(srv.store.list_docs()), 1)
+                self.assertEqual(srv.external_open_seq, 1)
+
+                # Heartbeat exposes doc_ids so UI always self-heals if initial /api/docs raced
+                hb_req = Request(
+                    f"http://127.0.0.1:{port}/api/heartbeat",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(hb_req, timeout=3) as hr:
+                    hb = json.loads(hr.read().decode("utf-8"))
+                self.assertEqual(len(hb["doc_ids"]), 1)
+                self.assertEqual(hb["external_open_seq"], 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 3. Persistent Light/Dark Theme survives restarts, refreshes & updates (injected into HTML too!)
+            ui_prefs_file = os.path.join(td, "ui_prefs.json")
+            with mock.patch.object(units_mod, "_ui_prefs_path", return_value=ui_prefs_file):
+                _, p0 = self.req_json("GET", "/api/prefs/ui")
+                self.assertEqual(p0["prefs"]["theme"], "dark")
+
+                _, p1 = self.req_json("POST", "/api/prefs/ui", {"theme": "light"})
+                self.assertTrue(p1["ok"])
+                self.assertEqual(p1["prefs"]["theme"], "light")
+                self.assertTrue(os.path.isfile(ui_prefs_file))
+
+                # HTML served by GET / immediately renders data-theme="light" (zero dark flash on refresh/update)
+                with urlopen(f"{self.base}/", timeout=5) as hr:
+                    html_txt = hr.read().decode("utf-8")
+                self.assertIn('data-theme="light"', html_txt)
+
+                # Fresh read after simulated restart still returns "light"
+                self.assertEqual(units_mod.get_ui_prefs(ui_prefs_file)["theme"], "light")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
