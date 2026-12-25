@@ -1911,7 +1911,7 @@ def prepare_print_pdf(
                 "add_fold_marks": bool(cfg.get("booklet_crop_marks", bk_copies > 1)),
                 "edge_margin_pt": (0.8 * PT_PER_CM) if (bk_copies > 1 or cfg.get("booklet_crop_marks")) else 0.0,
                 "copy_gap_pt": (0.8 * PT_PER_CM) if bk_copies > 1 else 0.0,
-                "crop_width_pt": 0.1,
+                "crop_width_pt": 0.5,
                 "crop_length_pt": 8.0 * PT_PER_MM,
                 "crop_style": "manual_extended",
             }

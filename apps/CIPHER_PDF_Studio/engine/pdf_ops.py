@@ -110,7 +110,7 @@ def compute_booklet_preview(pdf_bytes: bytes, opts: Optional[Dict] = None) -> Di
     add_fold_marks = bool(cfg.get("add_fold_marks", False))
     crop_length_pt = float(cfg.get("crop_length_pt") or (8.0 * PT_PER_MM))
     crop_offset_pt = float(cfg.get("crop_offset_pt") or (1.5 * PT_PER_MM))
-    crop_width_pt = float(cfg.get("crop_width_pt") or 0.1)
+    crop_width_pt = float(cfg.get("crop_width_pt") or 0.5)
     crop_style = (cfg.get("crop_style") or "manual_extended").strip().lower()
 
     default_gap = (0.8 * PT_PER_CM) if copies_per_sheet > 1 else 0.0
@@ -529,7 +529,7 @@ def compute_grid_layout(pdf_bytes: bytes, mode: str = "step_repeat", opts: Optio
     allow_scale = bool(cfg.get("allow_scale", False))
     max_cols_req = max(0, int(cfg.get("max_cols") or 0))
     max_rows_req = max(0, int(cfg.get("max_rows") or 0))
-    flow = (cfg.get("flow") or "ltr_rows").strip().lower()
+    flow = (cfg.get("flow") or "center").strip().lower()
 
     if allow_scale:
         if gmode == "step_repeat" and repeat_count > 0:
@@ -604,14 +604,71 @@ def compute_grid_layout(pdf_bytes: bytes, mode: str = "step_repeat", opts: Optio
         gy0 = m_top + (avail_h - grid_h) / 2.0
 
     trim_unused = bool(cfg.get("trim_unused", False))
+    scope_indices: List[int] = []
+    if gmode == "n_up":
+        scope_indices = resolve_page_indices(
+            n_pages,
+            scope=cfg.get("scope", "all"),
+            current_page=int(cfg.get("current_page", 1)),
+            start_page=int(cfg.get("start_page", 1)),
+            end_page=cfg.get("end_page"),
+            subset=cfg.get("subset", "all"),
+            custom_expr=cfg.get("custom_expr"),
+        )
+        if not scope_indices:
+            scope_indices = list(range(n_pages))
+
+    max_sheet_items = target_count if gmode == "step_repeat" else min(len(scope_indices), cols * rows)
+    if flow == "center" and max_sheet_items > 0:
+        eff_cols = min(cols, max_sheet_items)
+        eff_rows = math.ceil(max_sheet_items / eff_cols)
+        trim_grid_w = eff_cols * cell_w + max(0, eff_cols - 1) * gap_h
+        trim_grid_h = eff_rows * cell_h + max(0, eff_rows - 1) * gap_v
+    else:
+        trim_grid_w = grid_w
+        trim_grid_h = grid_h
+
     if trim_unused:
-        out_sw = grid_w + m_left + m_right
-        out_sh = grid_h + m_top + m_bot
+        out_sw = trim_grid_w + m_left + m_right
+        out_sh = trim_grid_h + m_top + m_bot
         gx0 = m_left
         gy0 = m_top
     else:
         out_sw = sw
         out_sh = sh
+
+    def build_centered_coords(item_count: int) -> List[Tuple[int, int, float, float]]:
+        n_items = max(0, min(cols * rows, item_count))
+        if n_items == 0:
+            return []
+        used_rows = math.ceil(n_items / cols)
+        used_h = used_rows * cell_h + max(0, used_rows - 1) * gap_v
+        if trim_unused:
+            s_gy0 = m_top
+        elif align in ("top_left", "top_right"):
+            s_gy0 = m_top
+        elif align in ("bottom_left", "bottom_right"):
+            s_gy0 = m_top + max(0.0, avail_h - used_h)
+        else:
+            s_gy0 = m_top + (avail_h - used_h) / 2.0
+
+        out_coords: List[Tuple[int, int, float, float]] = []
+        placed = 0
+        for r in range(used_rows):
+            row_n = min(cols, n_items - placed)
+            row_w = row_n * cell_w + max(0, row_n - 1) * gap_h
+            if trim_unused:
+                row_gx0 = m_left + (trim_grid_w - row_w) / 2.0
+            elif align in ("top_left", "bottom_left"):
+                row_gx0 = m_left
+            elif align in ("top_right", "bottom_right"):
+                row_gx0 = m_left + max(0.0, avail_w - row_w)
+            else:
+                row_gx0 = m_left + (avail_w - row_w) / 2.0
+            for c_vis in range(row_n - 1, -1, -1):
+                out_coords.append((r, c_vis, row_gx0 + c_vis * (cell_w + gap_h), s_gy0 + r * (cell_h + gap_v)))
+                placed += 1
+        return out_coords
 
     def build_slot_coords(is_back_sheet: bool = False) -> List[Tuple[int, int, float, float]]:
         slots = []
@@ -633,7 +690,7 @@ def compute_grid_layout(pdf_bytes: bytes, mode: str = "step_repeat", opts: Optio
 
     if gmode == "step_repeat":
         for src_idx in range(n_pages):
-            coords = build_slot_coords(False)[:target_count]
+            coords = build_centered_coords(target_count) if flow == "center" else build_slot_coords(False)[:target_count]
             cells = [
                 {
                     "row": r,
@@ -645,37 +702,39 @@ def compute_grid_layout(pdf_bytes: bytes, mode: str = "step_repeat", opts: Optio
             ]
             sheets_out.append({"sheet": src_idx + 1, "cells": cells})
     else:
-        # Make N-Up
-        scope_indices = resolve_page_indices(
-            n_pages,
-            scope=cfg.get("scope", "all"),
-            current_page=int(cfg.get("current_page", 1)),
-            start_page=int(cfg.get("start_page", 1)),
-            end_page=cfg.get("end_page"),
-            subset=cfg.get("subset", "all"),
-            custom_expr=cfg.get("custom_expr"),
-        )
-        if not scope_indices:
-            scope_indices = list(range(n_pages))
         num_sheets = max(1, math.ceil(len(scope_indices) / pages_per_sheet))
 
         for s_i in range(num_sheets):
-            coords = build_slot_coords(is_back_sheet=(s_i % 2 == 1))
-            cells = []
-            for slot_i, (r, c, x, y) in enumerate(coords):
-                if flow == "cut_and_stack":
-                    src_pos = slot_i * num_sheets + s_i
-                else:
-                    src_pos = s_i * pages_per_sheet + slot_i
-                if src_pos >= len(scope_indices):
-                    continue
-                src_idx = scope_indices[src_pos]
-                cells.append({
-                    "row": r,
-                    "col": c,
-                    "src_page": src_idx + 1,
-                    "rect": [round(x, 3), round(y, 3), round(x + cell_w, 3), round(y + cell_h, 3)],
-                })
+            if flow == "center":
+                start_i = s_i * pages_per_sheet
+                chunk = scope_indices[start_i : start_i + pages_per_sheet]
+                coords = build_centered_coords(len(chunk))
+                cells = [
+                    {
+                        "row": r,
+                        "col": c,
+                        "src_page": chunk[slot_i] + 1,
+                        "rect": [round(x, 3), round(y, 3), round(x + cell_w, 3), round(y + cell_h, 3)],
+                    }
+                    for slot_i, (r, c, x, y) in enumerate(coords)
+                ]
+            else:
+                coords = build_slot_coords(is_back_sheet=(s_i % 2 == 1))
+                cells = []
+                for slot_i, (r, c, x, y) in enumerate(coords):
+                    if flow == "cut_and_stack":
+                        src_pos = slot_i * num_sheets + s_i
+                    else:
+                        src_pos = s_i * pages_per_sheet + slot_i
+                    if src_pos >= len(scope_indices):
+                        continue
+                    src_idx = scope_indices[src_pos]
+                    cells.append({
+                        "row": r,
+                        "col": c,
+                        "src_page": src_idx + 1,
+                        "rect": [round(x, 3), round(y, 3), round(x + cell_w, 3), round(y + cell_h, 3)],
+                    })
             if cells:
                 sheets_out.append({"sheet": s_i + 1, "cells": cells})
 
@@ -729,7 +788,7 @@ def _render_grid_pdf(pdf_bytes: bytes, layout: Dict, opts: Dict) -> bytes:
     add_frames = bool(opts.get("add_frames", False))
     crop_len_pt = float(opts.get("crop_length_pt") or (8.0 * PT_PER_MM))
     crop_off_pt = float(opts.get("crop_offset_pt") or (1.5 * PT_PER_MM))
-    crop_w_pt = float(opts.get("crop_width_pt") or 0.1)
+    crop_w_pt = float(opts.get("crop_width_pt") or 0.5)
     crop_style = opts.get("crop_style") or "manual_extended"
 
     out_doc = pymupdf.open()
@@ -737,6 +796,15 @@ def _render_grid_pdf(pdf_bytes: bytes, layout: Dict, opts: Dict) -> bytes:
         for s_info in layout["sheets"]:
             out_pg = out_doc.new_page(width=sw, height=sh)
             cell_rects: List[Tuple[float, float, float, float]] = []
+            row_max_col: Dict[int, int] = {}
+            sheet_max_row = 0
+            for c_item in s_info["cells"]:
+                rr_i = int(c_item["row"])
+                cc_i = int(c_item["col"])
+                if rr_i > sheet_max_row:
+                    sheet_max_row = rr_i
+                if cc_i > row_max_col.get(rr_i, -1):
+                    row_max_col[rr_i] = cc_i
             for cell in s_info["cells"]:
                 src_idx = int(cell["src_page"]) - 1
                 src_pg = src_doc[src_idx]
@@ -753,10 +821,10 @@ def _render_grid_pdf(pdf_bytes: bytes, layout: Dict, opts: Dict) -> bytes:
                 else:
                     eff_sc = min(cw / max(1.0, float(trim_rect.width)), ch / max(1.0, float(trim_rect.height)))
 
-                room_l = m["left"] if c_idx == 0 else gap_h / 2.0
-                room_r = m["right"] if c_idx == cols - 1 else gap_h / 2.0
-                room_t = m["top"] if r_idx == 0 else gap_v / 2.0
-                room_b = m["bottom"] if r_idx == rows - 1 else gap_v / 2.0
+                room_l = max(m["left"], x0) if c_idx == 0 else gap_h / 2.0
+                room_r = max(m["right"], sw - x1) if c_idx >= row_max_col.get(r_idx, cols - 1) else gap_h / 2.0
+                room_t = max(m["top"], y0) if r_idx == 0 else gap_v / 2.0
+                room_b = max(m["bottom"], sh - y1) if r_idx >= sheet_max_row else gap_v / 2.0
                 inv_sc = 1.0 / max(1e-4, eff_sc)
 
                 if item_rotate == 90:
@@ -1952,7 +2020,7 @@ def create_slides_handout(pdf_bytes: bytes, opts: Optional[Dict] = None) -> Tupl
             if add_frames and frame_rects:
                 draw_page_frames(out_pg, frame_rects, line_width_pt=0.25, color=(0.35, 0.35, 0.35))
             if add_crop_marks and frame_rects:
-                draw_crop_marks(out_pg, frame_rects, length_pt=8.0 * PT_PER_MM, offset_pt=1.5 * PT_PER_MM, line_width_pt=0.1, style="manual_extended")
+                draw_crop_marks(out_pg, frame_rects, length_pt=8.0 * PT_PER_MM, offset_pt=1.5 * PT_PER_MM, line_width_pt=0.5, style="manual_extended")
             if add_page_numbers:
                 lbl = f"{s_info['sheet']} / {total_sheets}"
                 tw = len(lbl) * 5.0
@@ -2004,7 +2072,7 @@ def compute_resize_place_layout(pdf_bytes: bytes, opts: Optional[Dict] = None) -
     add_crop_marks = bool(cfg.get("add_crop_marks", True))
     crop_length_pt = float(cfg.get("crop_length_pt") or (8.0 * PT_PER_MM))
     crop_offset_pt = float(cfg.get("crop_offset_pt") if cfg.get("crop_offset_pt") is not None else (1.5 * PT_PER_MM))
-    crop_width_pt = float(cfg.get("crop_width_pt") or 0.1)
+    crop_width_pt = float(cfg.get("crop_width_pt") or 0.5)
     crop_style = (cfg.get("crop_style") or "manual_extended").strip().lower()
     add_frame = bool(cfg.get("add_frame", False))
 

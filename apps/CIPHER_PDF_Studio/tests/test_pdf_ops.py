@@ -329,7 +329,7 @@ class TestPdfStudioEngine(unittest.TestCase):
         a5 = (14.8 * PT_PER_CM, 21.0 * PT_PER_CM)
         pdf_8 = make_sample_pdf([a5] * 8, labels=[f"NUP_{i}" for i in range(1, 9)])
 
-        for flow in ("ltr_rows", "rtl_rows", "top_to_bottom", "cut_and_stack", "duplex_mirror"):
+        for flow in ("center", "ltr_rows", "rtl_rows", "top_to_bottom", "cut_and_stack", "duplex_mirror"):
             out_b, meta = pdf_ops.make_n_up(
                 pdf_8,
                 {
@@ -353,6 +353,53 @@ class TestPdfStudioEngine(unittest.TestCase):
                     txt1 = od[0].get_text()
                     self.assertIn("NUP_1", txt1)
                     self.assertIn("NUP_3", txt1)
+
+        # Default centered N-Up flow: 1 item on large sheet sits dead-center (not top-right/top-left),
+        # and default manual crop mark width is 0.5 pt
+        card = make_sample_pdf([(9.0 * PT_PER_CM, 5.0 * PT_PER_CM)], labels=["CENTER_1"])
+        out_c1, meta_c1 = pdf_ops.make_n_up(
+            card,
+            {
+                "sheet_w_pt": 33.0 * PT_PER_CM,
+                "sheet_h_pt": 48.7 * PT_PER_CM,
+                "orientation": "wide",
+                "allow_scale": False,
+                "add_crop_marks": True,
+            },
+        )
+        self.assertEqual(len(meta_c1["sheets"]), 1)
+        self.assertEqual(len(meta_c1["sheets"][0]["cells"]), 1)
+        c1_r = meta_c1["sheets"][0]["cells"][0]["rect"]
+        self.assertAlmostEqual((c1_r[0] + c1_r[2]) / 2.0, meta_c1["sheet_w_pt"] / 2.0, delta=0.5)
+        self.assertAlmostEqual((c1_r[1] + c1_r[3]) / 2.0, meta_c1["sheet_h_pt"] / 2.0, delta=0.5)
+        with pymupdf.open(stream=out_c1, filetype="pdf") as od_c1:
+            crop_05 = [d for d in od_c1[0].get_drawings() if d.get("width") is not None and abs(float(d["width"]) - 0.5) < 0.02]
+            self.assertGreater(len(crop_05), 0, "Expected default 0.5 pt manual crop marks!")
+
+        # 3 items in a 2x2 centered N-Up: row 0 (2 items) centered, row 1 (1 item) centered horizontally
+        pdf_3 = make_sample_pdf([a5] * 3, labels=["C1", "C2", "C3"])
+        _out_c3, meta_c3 = pdf_ops.make_n_up(
+            pdf_3,
+            {
+                "sheet_w_pt": 33.0 * PT_PER_CM,
+                "sheet_h_pt": 48.7 * PT_PER_CM,
+                "orientation": "wide",
+                "max_cols": 2,
+                "max_rows": 2,
+                "allow_scale": True,
+                "flow": "center",
+            },
+        )
+        c3_cells = meta_c3["sheets"][0]["cells"]
+        self.assertEqual(len(c3_cells), 3)
+        last_r = c3_cells[2]["rect"]
+        self.assertAlmostEqual((last_r[0] + last_r[2]) / 2.0, meta_c3["sheet_w_pt"] / 2.0, delta=0.5)
+
+        # Default crop_width_pt is 0.5 in resize_and_place and booklet too
+        _out_rp, meta_rp = pdf_ops.resize_and_place_on_page(card, {"add_crop_marks": True})
+        self.assertAlmostEqual(meta_rp["crop_width_pt"], 0.5, delta=0.01)
+        _out_bk, meta_bk = pdf_ops.create_booklet(pdf_8, {"add_crop_marks": True})
+        self.assertAlmostEqual(meta_bk["crop_width_pt"], 0.5, delta=0.01)
 
     def test_05_trim_and_shift_and_creep(self):
         pdf_4 = make_sample_pdf([(20.0 * PT_PER_CM, 25.0 * PT_PER_CM)] * 4, labels=[f"TRIM_{i}" for i in range(1, 5)])

@@ -32,7 +32,7 @@ def draw_crop_marks(
     cell_rects: Iterable[Tuple[float, float, float, float]],
     length_pt: float = 22.68,
     offset_pt: float = 4.25,
-    line_width_pt: float = 0.1,
+    line_width_pt: float = 0.5,
     style: str = "manual_extended",
     color: Tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> int:
@@ -147,7 +147,7 @@ def draw_fold_marks(
     spread_rects: Iterable[Tuple[float, float, float, float]],
     length_pt: float = 14.0,
     offset_pt: float = 4.25,
-    line_width_pt: float = 0.1,
+    line_width_pt: float = 0.5,
     color: Tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> int:
     """Draw dashed spine-fold ticks at the top and bottom center of each booklet spread."""

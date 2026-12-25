@@ -3155,9 +3155,6 @@
     });
 
     $("btn-modal-close").addEventListener("click", closeModal);
-    $("modal-backdrop").addEventListener("click", function (e) {
-      if (e.target === $("modal-backdrop")) closeModal();
-    });
 
     // Global drag-and-drop PDF & Image opening / inserting (with top tab-bar standalone-file & per-tab targeting)
     window.addEventListener("dragover", function (e) {

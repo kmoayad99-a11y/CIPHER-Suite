@@ -157,7 +157,7 @@
                   '<div class="field-row"><label>البعد عن التصميم (' + uLbl + ')</label><input id="bk-crop-off" type="number" step="0.05" min="0" value="' + defCropOff + '" /></div>' +
                 '</div>' +
                 '<div class="two-col">' +
-                  '<div class="field-row"><label>السماكة ثابتة (pt)</label><input id="bk-crop-width" type="number" step="0.05" min="0.05" value="0.1" /></div>' +
+                  '<div class="field-row"><label>السماكة ثابتة (pt)</label><input id="bk-crop-width" type="number" step="0.05" min="0.05" value="0.5" /></div>' +
                   '<div class="field-row"><label>نمط الحدود</label><select id="bk-crop-style"><option value="manual_extended" selected>قص يدوي طويل (مقصلة)</option><option value="outer_only">خارجي فقط</option><option value="all">كل ركن</option></select></div>' +
                 '</div>' +
               '</div>' +
@@ -241,7 +241,7 @@
         add_fold_marks: foldOn,
         crop_length_pt: unitToPt(document.getElementById("bk-crop-len").value, ctx.unit),
         crop_offset_pt: unitToPt(document.getElementById("bk-crop-off").value, ctx.unit),
-        crop_width_pt: parseFloat(document.getElementById("bk-crop-width").value || "0.1") || 0.1,
+        crop_width_pt: parseFloat(document.getElementById("bk-crop-width").value || "0.5") || 0.5,
         crop_style: document.getElementById("bk-crop-style").value,
         reading_dir: document.querySelector('input[name="bk-dir"]:checked').value,
         front_back_mode: document.querySelector('input[name="bk-fb"]:checked').value,
@@ -459,7 +459,7 @@
                   '<div class="field-row"><label>البعد (' + uLbl + ')</label><input id="gr-crop-off" type="number" step="0.05" min="0" value="' + defaultCropOff + '" /></div>' +
                 '</div>' +
                 '<div class="two-col">' +
-                  '<div class="field-row"><label>السماكة ثابتة (pt)</label><input id="gr-crop-width" type="number" step="0.05" min="0.05" value="0.1" /></div>' +
+                  '<div class="field-row"><label>السماكة ثابتة (pt)</label><input id="gr-crop-width" type="number" step="0.05" min="0.05" value="0.5" /></div>' +
                   '<div class="field-row"><label>النمط</label><select id="gr-crop-style"><option value="manual_extended" selected>قص يدوي طويل (مقصلة)</option><option value="outer_only">مقصلة خارجي فقط</option><option value="all">شامل كل قطعة</option></select></div>' +
                 '</div>' +
               '</div>' +
@@ -494,7 +494,7 @@
                 '<select id="gr-align"><option value="center" selected>توسيط (Centre)</option><option value="top_right">أعلى اليمين</option><option value="top_left">أعلى اليسار</option><option value="bottom_right">أسفل اليمين</option><option value="bottom_left">أسفل اليسار</option></select>' +
               '</div>' +
               '<div class="field-row"><label>اتجاه التدفق (Flow)</label>' +
-                '<select id="gr-flow"><option value="ltr_rows">يسار لليمين ثم لأسفل</option><option value="rtl_rows" ' + (isNup ? "selected" : "") + '>يمين لليسار (عربي)</option><option value="top_to_bottom">من أعلى لأسفل (أعمدة)</option><option value="cut_and_stack">قص وتكديس (Cut &amp; Stack)</option><option value="duplex_mirror">طباعة وجهين متطابق (Duplex)</option></select>' +
+                '<select id="gr-flow"><option value="center" selected>توسيط (Center)</option><option value="rtl_rows">يمين لليسار (عربي)</option><option value="ltr_rows">يسار لليمين ثم لأسفل</option><option value="top_to_bottom">من أعلى لأسفل (أعمدة)</option><option value="cut_and_stack">قص وتكديس (Cut &amp; Stack)</option><option value="duplex_mirror">طباعة وجهين متطابق (Duplex)</option></select>' +
               '</div>' +
             '</div>' +
           '</div>' +
@@ -560,7 +560,7 @@
         add_crop_marks: useM && document.getElementById("gr-crop-on").checked,
         crop_length_pt: unitToPt(document.getElementById("gr-crop-len").value, ctx.unit),
         crop_offset_pt: unitToPt(document.getElementById("gr-crop-off").value, ctx.unit),
-        crop_width_pt: parseFloat(document.getElementById("gr-crop-width").value || "0.1") || 0.1,
+        crop_width_pt: parseFloat(document.getElementById("gr-crop-width").value || "0.5") || 0.5,
         crop_style: document.getElementById("gr-crop-style").value,
         add_frames: useM && document.getElementById("gr-frames").checked,
         sheet_w_pt: swPt,
@@ -2614,7 +2614,10 @@
                 '<div class="field-row"><label>ارتفاع التصميم (' + uLbl + ')</label><input id="rp-dh" type="number" step="0.1" min="0.5" value="' + toUnitVal(origH, ctx.unit) + '" /></div>' +
               '</div>' +
               '<div class="two-col" style="margin-top:6px;align-items:center">' +
-                '<label class="check-row"><input id="rp-lock-aspect" type="checkbox" checked /> 🔒 ربط التناسب</label>' +
+                '<div class="inline-inline" style="gap:8px;flex-wrap:wrap">' +
+                  '<label class="check-row"><input id="rp-lock-aspect" type="checkbox" checked /> 🔒 ربط التناسب</label>' +
+                  '<button type="button" id="rp-swap-dims" class="qty-pill" title="تبديل العرض والارتفاع (الطول ↔ العرض)">⇄ قلب الصفحة</button>' +
+                '</div>' +
                 '<div class="field-row"><label>أسلوب الملاءمة داخل المقاس</label>' +
                   '<select id="rp-fit-mode">' +
                     '<option value="fit" selected>احتواء متناسب بدون قص (Fit)</option>' +
@@ -2685,7 +2688,7 @@
               '<div class="three-col" style="margin-top:6px">' +
                 '<div class="field-row"><label>طول العلامة (' + uLbl + ')</label><input id="rp-crop-len" type="number" step="0.05" min="0.1" value="' + defCropLen + '" /></div>' +
                 '<div class="field-row"><label>بعد العلامة (' + uLbl + ')</label><input id="rp-crop-off" type="number" step="0.05" min="0" value="' + defCropOff + '" /></div>' +
-                '<div class="field-row"><label>سُمك الخط (pt)</label><input id="rp-crop-w" type="number" step="0.05" min="0.05" max="2" value="0.1" /></div>' +
+                '<div class="field-row"><label>سُمك الخط (pt)</label><input id="rp-crop-w" type="number" step="0.05" min="0.05" max="2" value="0.5" /></div>' +
               '</div>' +
             '</div>' +
             '<label class="check-row"><input id="rp-new-doc" type="checkbox" checked /> إنشاء مستند جديد في تبويب مستقل</label>' +
@@ -2731,6 +2734,7 @@
       if (!pair) return;
       var wPt = pair[0] * PT_PER_CM;
       var hPt = pair[1] * PT_PER_CM;
+      aspect = wPt / Math.max(1, hPt);
       document.getElementById("rp-dw").value = String(toUnitVal(wPt, ctx.unit));
       document.getElementById("rp-dh").value = String(toUnitVal(hPt, ctx.unit));
     }
@@ -2777,7 +2781,7 @@
         crop_style: document.getElementById("rp-crop-style").value,
         crop_length_pt: unitToPt(document.getElementById("rp-crop-len").value, ctx.unit),
         crop_offset_pt: unitToPt(document.getElementById("rp-crop-off").value, ctx.unit),
-        crop_width_pt: parseFloat(document.getElementById("rp-crop-w").value || "0.1") || 0.1,
+        crop_width_pt: parseFloat(document.getElementById("rp-crop-w").value || "0.5") || 0.5,
         add_frame: document.getElementById("rp-frame").checked,
         create_new: document.getElementById("rp-new-doc").checked
       });
@@ -2872,6 +2876,22 @@
       if (document.getElementById("rp-lock-aspect").checked && val > 0) {
         document.getElementById("rp-dw").value = String(ctx.unit === "mm" ? +(val * aspect).toFixed(2) : +(val * aspect).toFixed(3));
       }
+      refreshPreview();
+    });
+
+    document.getElementById("rp-swap-dims").addEventListener("click", function () {
+      var dwEl = document.getElementById("rp-dw");
+      var dhEl = document.getElementById("rp-dh");
+      var oldW = dwEl.value;
+      var oldH = dhEl.value;
+      dwEl.value = oldH;
+      dhEl.value = oldW;
+      var wNum = parseFloat(dwEl.value);
+      var hNum = parseFloat(dhEl.value);
+      if (wNum > 0 && hNum > 0) {
+        aspect = wNum / hNum;
+      }
+      document.getElementById("rp-design-preset").value = "custom";
       refreshPreview();
     });
 
