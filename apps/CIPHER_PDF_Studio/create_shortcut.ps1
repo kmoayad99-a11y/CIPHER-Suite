@@ -21,7 +21,6 @@ if ($ExePath) {
     $Sc.Arguments = ""
     $Sc.WorkingDirectory = Split-Path -Parent $ExePath
     $Sc.IconLocation = "$ExePath,0"
-    & $ExePath --register-pdf | Out-Null
 } else {
     $Sc.TargetPath = "wscript.exe"
     $Sc.Arguments = "`"" + (Join-Path $AppDir "launch.vbs") + "`""
@@ -40,6 +39,9 @@ if ($StartMenu -and (Test-Path $StartMenu)) {
     $SmSc.IconLocation = $Sc.IconLocation
     $SmSc.Description = $Sc.Description
     $SmSc.Save()
+}
+if ($ExePath) {
+    & $ExePath --register-pdf | Out-Null
 }
 $OldLink = Join-Path $Desktop "PrintShop PDF Studio.lnk"
 if (Test-Path $OldLink) { Remove-Item $OldLink -Force -ErrorAction SilentlyContinue }

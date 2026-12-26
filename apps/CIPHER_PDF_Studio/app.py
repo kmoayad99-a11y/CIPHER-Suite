@@ -432,6 +432,12 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
 
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("CIPHER.PDFStudio")
+    except Exception:
+        pass
+
     # Apply any staged GitHub update BEFORE importing engine/server so modules never mix old & new versions
     try:
         import cipher_updater
@@ -452,11 +458,12 @@ def main() -> int:
     except Exception:
         pass
 
-    # Keep Windows Explorer shell open command ("%1") & PDF thumbnail handler intact after installs/updates
+    # Keep Windows Explorer shell open command ("%1"), taskbar shortcut AUMID & PDF thumbnail handler intact
     def _ensure_shell_hooks() -> None:
         try:
             from engine import win_assoc as _wa
             _wa.ensure_pdf_open_command()
+            _wa.ensure_shortcuts_aumid()
             _wa.ensure_pdf_thumbnail_handler()
         except Exception:
             pass
@@ -519,17 +526,39 @@ def main() -> int:
     if proc is None:
         webbrowser.open(url)
 
+    from engine import win_assoc as _wa_win
+
+    def _fast_stamp_window() -> None:
+        for _ in range(45):
+            if stop_event.is_set():
+                return
+            hw = _find_app_window_hwnd()
+            if hw:
+                _wa_win.stamp_window_taskbar_identity(hw)
+                # Re-verify briefly after Edge finishes initial page load so Edge cannot overwrite AUMID
+                time.sleep(0.8)
+                hw2 = _find_app_window_hwnd()
+                if hw2:
+                    _wa_win.stamp_window_taskbar_identity(hw2)
+                return
+            time.sleep(0.15)
+
+    threading.Thread(target=_fast_stamp_window, daemon=True, name="CipherTaskbarStamp").start()
+
     start_ts = time.time()
     try:
         # Stay alive while the app window is open, a dialog is active, or heartbeating (never die on minimize/dialog/F5)
         while not stop_event.is_set():
             time.sleep(1.0)
+            hwnd_cur = _find_app_window_hwnd()
+            if hwnd_cur:
+                _wa_win.stamp_window_taskbar_identity(hwnd_cur)
             since_ping = time.time() - server.last_heartbeat
             browser_alive = (proc is not None and proc.poll() is None)
             dialog_active = getattr(server, "dialog_open_count", 0) > 0
             if dialog_active:
                 continue
-            win_open = _has_visible_app_window()
+            win_open = bool(hwnd_cur)
             if server.has_client_ping:
                 if since_ping > 18.0 and (not browser_alive) and (not win_open):
                     break

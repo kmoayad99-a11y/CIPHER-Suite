@@ -12,6 +12,8 @@ from typing import Dict, Optional
 
 PROG_ID = "PrintShopPDFStudio.PDF"
 APP_NAME = "PrintShop PDF Studio"
+APP_DISPLAY_NAME = "CIPHER PDF Studio"
+APP_USER_MODEL_ID = "CIPHER.PDFStudio"
 APP_DESC = "قارئ ومونتاج PDF للمطابع — PrintShop PDF Studio"
 CAP_SUBKEY = r"Software\PrintShopPDFStudio\Capabilities"
 USER_CHOICE_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\UserChoice"
@@ -188,6 +190,7 @@ def register_pdf_association(exe_path: Optional[str] = None) -> Dict:
 
     # 6. Register Windows Explorer PDF Thumbnail Preview Handler (Page 1 + CIPHER PRO seal)
     thumb_res = register_pdf_thumbnail_handler(exe_path=exe, notify=False)
+    aumid_res = ensure_shortcuts_aumid()
 
     _notify_shell_assoc_changed(refresh_cache=True)
     return {
@@ -196,7 +199,203 @@ def register_pdf_association(exe_path: Optional[str] = None) -> Dict:
         "exe_name": exe_name,
         "prog_id": PROG_ID,
         "thumbnail_handler": thumb_res,
+        "shortcuts_aumid": aumid_res,
     }
+
+
+def _resolve_relaunch_and_icon(exe_path: Optional[str] = None) -> tuple[str, str, str]:
+    """Return `(relaunch_command, icon_resource_unquoted, raw_ico_path)` for taskbar pinning."""
+    exe = resolve_app_exe_path(exe_path)
+    app_script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app.py")
+    if exe:
+        relaunch_cmd = f'"{exe}"'
+    elif os.path.isfile(app_script):
+        py_cand = os.path.abspath(sys.executable)
+        pyw_cand = os.path.join(os.path.dirname(py_cand), "pythonw.exe")
+        py_bin = pyw_cand if os.path.isfile(pyw_cand) else py_cand
+        relaunch_cmd = f'"{py_bin}" "{app_script}"'
+    else:
+        relaunch_cmd = ""
+
+    perm_icon = _install_permanent_app_icon(exe)
+    raw_ico = ""
+    if perm_icon:
+        # perm_icon is '"C:\...\cipher_pdf.ico",0' -> strip quotes for RelaunchIconResource & LoadImageW
+        path_part = perm_icon.rsplit(",", 1)[0].strip().strip('"')
+        if os.path.isfile(path_part):
+            raw_ico = path_part
+            icon_res = f"{raw_ico},0"
+        else:
+            icon_res = perm_icon.replace('"', "")
+    elif exe:
+        icon_res = f"{exe},0"
+    else:
+        icon_res = ""
+    return relaunch_cmd, icon_res, raw_ico
+
+
+def stamp_shortcut_aumid(lnk_path: str, aumid: str = APP_USER_MODEL_ID) -> bool:
+    """Stamp System.AppUserModel.ID onto an existing .lnk shortcut so Windows groups the running app under it."""
+    if os.name != "nt" or not lnk_path or not os.path.isfile(lnk_path):
+        return False
+    co_inited = False
+    sl = pf = ps = None
+    try:
+        import pythoncom
+        from win32com.propsys import propsys, pscon
+        from win32com.shell import shell
+
+        try:
+            pythoncom.CoInitialize()
+            co_inited = True
+        except Exception:
+            co_inited = False
+
+        sl = pythoncom.CoCreateInstance(
+            shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink
+        )
+        pf = sl.QueryInterface(pythoncom.IID_IPersistFile)
+        pf.Load(os.path.abspath(lnk_path), 0x00000002)  # STGM_READWRITE
+        ps = sl.QueryInterface(propsys.IID_IPropertyStore)
+        try:
+            cur_val = ps.GetValue(pscon.PKEY_AppUserModel_ID).GetValue()
+        except Exception:
+            cur_val = None
+        if cur_val == aumid:
+            return False
+        ps.SetValue(pscon.PKEY_AppUserModel_ID, propsys.PROPVARIANTType(aumid))
+        ps.Commit()
+        abs_lnk = os.path.abspath(lnk_path)
+        pf.Save(abs_lnk, True)
+        try:
+            ctypes.windll.shell32.SHChangeNotify(0x00002000, 0x0005, ctypes.c_wchar_p(abs_lnk), None)
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+    finally:
+        ps = pf = sl = None
+        if co_inited:
+            try:
+                import pythoncom
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+
+def ensure_shortcuts_aumid() -> Dict:
+    """Stamp our AppUserModelID onto Desktop, Start Menu, and already-pinned Taskbar CIPHER PDF Studio shortcuts."""
+    if os.name != "nt":
+        return {"ok": False, "updated": []}
+    home = os.path.expanduser("~")
+    appdata = os.environ.get("APPDATA") or ""
+    candidates = [
+        os.path.join(home, "Desktop", f"{APP_DISPLAY_NAME}.lnk"),
+        os.path.join(home, "OneDrive", "Desktop", f"{APP_DISPLAY_NAME}.lnk"),
+    ]
+    if appdata:
+        candidates.extend([
+            os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", f"{APP_DISPLAY_NAME}.lnk"),
+            os.path.join(appdata, "Microsoft", "Internet Explorer", "Quick Launch", "User Pinned", "TaskBar", f"{APP_DISPLAY_NAME}.lnk"),
+        ])
+    updated = []
+    seen = set()
+    for p in candidates:
+        norm = os.path.normcase(os.path.abspath(p))
+        if norm in seen or not os.path.isfile(p):
+            continue
+        seen.add(norm)
+        if stamp_shortcut_aumid(p, APP_USER_MODEL_ID):
+            updated.append(p)
+    return {"ok": True, "updated": updated}
+
+
+def stamp_window_taskbar_identity(hwnd: int, exe_path: Optional[str] = None) -> bool:
+    """Bind the running Edge --app HWND to CIPHER PDF Studio's AUMID, icon & relaunch command for proper taskbar pinning."""
+    if os.name != "nt" or not hwnd:
+        return False
+    co_inited = False
+    store = tb = None
+    try:
+        import pythoncom
+        from win32com.propsys import propsys, pscon
+
+        try:
+            pythoncom.CoInitialize()
+            co_inited = True
+        except Exception:
+            co_inited = False
+
+        relaunch_cmd, icon_res, raw_ico = _resolve_relaunch_and_icon(exe_path)
+        if not relaunch_cmd:
+            return False
+
+        store = propsys.SHGetPropertyStoreForWindow(int(hwnd), propsys.IID_IPropertyStore)
+        try:
+            cur_id = store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue()
+            cur_cmd = store.GetValue(pscon.PKEY_AppUserModel_RelaunchCommand).GetValue()
+        except Exception:
+            cur_id, cur_cmd = None, None
+        if cur_id == APP_USER_MODEL_ID and cur_cmd == relaunch_cmd:
+            return True
+
+        store.SetValue(pscon.PKEY_AppUserModel_ID, propsys.PROPVARIANTType(APP_USER_MODEL_ID))
+        store.SetValue(pscon.PKEY_AppUserModel_RelaunchCommand, propsys.PROPVARIANTType(relaunch_cmd))
+        if icon_res:
+            store.SetValue(pscon.PKEY_AppUserModel_RelaunchIconResource, propsys.PROPVARIANTType(icon_res))
+        store.SetValue(pscon.PKEY_AppUserModel_RelaunchDisplayNameResource, propsys.PROPVARIANTType(APP_DISPLAY_NAME))
+        store.Commit()
+
+        if raw_ico and os.path.isfile(raw_ico):
+            try:
+                from ctypes import wintypes
+
+                user32 = ctypes.windll.user32
+                user32.LoadImageW.argtypes = [
+                    wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                    ctypes.c_int, ctypes.c_int, wintypes.UINT,
+                ]
+                user32.LoadImageW.restype = wintypes.HANDLE
+                user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                user32.SendMessageW.restype = ctypes.c_ssize_t
+                IMAGE_ICON = 1
+                LR_LOADFROMFILE = 0x0010
+                WM_SETICON = 0x0080
+                h_big = user32.LoadImageW(None, raw_ico, IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+                h_small = user32.LoadImageW(None, raw_ico, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+                if h_big:
+                    user32.SendMessageW(int(hwnd), WM_SETICON, 1, int(h_big))
+                if h_small:
+                    user32.SendMessageW(int(hwnd), WM_SETICON, 0, int(h_small))
+            except Exception:
+                pass
+
+        # Force Windows Taskbar to re-read our new AUMID & Relaunch properties and regroup under the pinned icon
+        try:
+            from win32com.shell import shell
+
+            tb = pythoncom.CoCreateInstance(
+                shell.CLSID_TaskbarList, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_ITaskbarList
+            )
+            tb.HrInit()
+            tb.DeleteTab(int(hwnd))
+            tb.AddTab(int(hwnd))
+            if int(ctypes.windll.user32.GetForegroundWindow()) == int(hwnd):
+                tb.ActivateTab(int(hwnd))
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+    finally:
+        tb = store = None
+        if co_inited:
+            try:
+                import pythoncom
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
 
 
 def ensure_pdf_open_command() -> Dict:

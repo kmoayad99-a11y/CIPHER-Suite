@@ -904,6 +904,35 @@ class TestServerApi(unittest.TestCase):
                 # Fresh read after simulated restart still returns "light"
                 self.assertEqual(units_mod.get_ui_prefs(ui_prefs_file)["theme"], "light")
 
+            # 4. Taskbar AppUserModelID stamping on .lnk shortcuts & Relaunch command resolution
+            if os.name == "nt":
+                import pythoncom
+                from win32com.propsys import propsys, pscon
+                from win32com.shell import shell
+                from engine import win_assoc
+
+                pythoncom.CoInitialize()
+                try:
+                    lnk_p = os.path.join(td, "CIPHER PDF Studio.lnk")
+                    sl = pythoncom.CoCreateInstance(
+                        shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink
+                    )
+                    sl.SetPath(sys.executable)
+                    sl.QueryInterface(pythoncom.IID_IPersistFile).Save(lnk_p, 0)
+
+                    self.assertTrue(win_assoc.stamp_shortcut_aumid(lnk_p))
+                    # Second call is idempotent no-op
+                    self.assertFalse(win_assoc.stamp_shortcut_aumid(lnk_p))
+                    ps_r = propsys.SHGetPropertyStoreFromParsingName(lnk_p, None, 0, propsys.IID_IPropertyStore)
+                    self.assertEqual(ps_r.GetValue(pscon.PKEY_AppUserModel_ID).GetValue(), win_assoc.APP_USER_MODEL_ID)
+
+                    rcmd, rico, _raw = win_assoc._resolve_relaunch_and_icon()
+                    self.assertTrue(bool(rcmd))
+                    self.assertTrue(bool(rico))
+                    self.assertFalse(rico.startswith('"'))
+                finally:
+                    pythoncom.CoUninitialize()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
