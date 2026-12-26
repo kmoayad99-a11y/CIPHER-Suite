@@ -1999,16 +1999,24 @@
     var selSet = {};
     selList.forEach(function (p) { selSet[p] = true; });
 
-    // Only touch elements that were active/selected or are newly active/selected
-    box.querySelectorAll(".thumb-item.active, .thumb-item.selected").forEach(function (el) {
-      var pno = parseInt(el.getAttribute("data-th-pno"), 10);
-      if (pno !== state.currentPage) el.classList.remove("active");
-      if (!selSet[pno]) el.classList.remove("selected");
-    });
-    selList.forEach(function (p) {
-      var selEl = box.querySelector('.thumb-item[data-th-pno="' + p + '"]');
-      if (selEl) selEl.classList.add("selected");
-    });
+    // Single O(N) pass when selecting many pages (e.g. Ctrl+A on 500-page PDFs)
+    if (selList.length > 12) {
+      box.querySelectorAll(".thumb-item[data-th-pno]").forEach(function (el) {
+        var pno = parseInt(el.getAttribute("data-th-pno"), 10);
+        el.classList.toggle("active", pno === state.currentPage);
+        el.classList.toggle("selected", Boolean(selSet[pno]));
+      });
+    } else {
+      box.querySelectorAll(".thumb-item.active, .thumb-item.selected").forEach(function (el) {
+        var pno = parseInt(el.getAttribute("data-th-pno"), 10);
+        if (pno !== state.currentPage) el.classList.remove("active");
+        if (!selSet[pno]) el.classList.remove("selected");
+      });
+      selList.forEach(function (p) {
+        var selEl = box.querySelector('.thumb-item[data-th-pno="' + p + '"]');
+        if (selEl) selEl.classList.add("selected");
+      });
+    }
     var actEl = box.querySelector('.thumb-item[data-th-pno="' + state.currentPage + '"]');
     if (actEl) {
       actEl.classList.add("active");
@@ -2885,6 +2893,17 @@
     closePreviewRotateMenu();
   }
 
+  function selectAllPages() {
+    if (!state.activeDocInfo || !state.activeDocInfo.page_count) return;
+    var total = state.activeDocInfo.page_count;
+    var all = [];
+    for (var i = 1; i <= total; i++) all.push(i);
+    state.selectedPages = all;
+    state.lastSelectedPage = state.currentPage || 1;
+    renderThumbnailsActiveOnly(false);
+    setStatus("تم تحديد جميع الصفحات (" + total + (total === 1 ? " صفحة)" : " صفحة)"));
+  }
+
   function runMenuAction(action) {
     if (action === "open") triggerOpenFilePicker();
     else if (action === "save") saveCurrentDoc(false);
@@ -2907,6 +2926,7 @@
     else if (action === "copy-page") { if (state.activeDocInfo) copyPageToClipboard(null); }
     else if (action === "paste-page") { if (state.activeDocInfo) pasteClipboardAt(state.currentPage, "after"); }
     else if (action === "dup-page") { if (state.activeDocInfo) duplicatePageNow(null); }
+    else if (action === "select-all-pages") { selectAllPages(); }
     else if (action === "search") { var sEl = $("inp-search"); if (sEl) { sEl.focus(); sEl.select(); } }
     else if (action === "zoom-in") applyStageZoom(state.zoom * 1.15);
     else if (action === "zoom-out") applyStageZoom(state.zoom / 1.15);
@@ -3405,6 +3425,10 @@
       }
 
       if (modalOpen) {
+        if (mod && !e.shiftKey && (code === "KeyA" || keyLow === "a" || keyLow === "ش") && !isEditableTarget(e.target)) {
+          e.preventDefault();
+          return;
+        }
         if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !isModalArrowBlockedTarget(e.target)) {
           var navAction = null;
           if (e.key === "ArrowLeft" || e.key === "ArrowDown" || e.key === "PageDown") {
@@ -3461,6 +3485,15 @@
       }
 
       if (isEditableTarget(e.target)) return;
+
+      if (mod && !e.shiftKey && (code === "KeyA" || keyLow === "a" || keyLow === "ش")) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (state.activeDocInfo && state.activeDocInfo.page_count > 0) {
+          selectAllPages();
+        }
+        return;
+      }
 
       if (mod && !e.shiftKey && (code === "KeyZ" || keyLow === "z")) {
         e.preventDefault();

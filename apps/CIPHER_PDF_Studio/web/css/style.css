@@ -87,6 +87,12 @@ html, body {
   display: flex;
   flex-direction: column;
   height: 100vh;
+  user-select: none;
+}
+
+.studio-root input,
+.studio-root textarea {
+  user-select: text;
 }
 
 /* Top Desktop Menu Bar (Acrobat-style) */
