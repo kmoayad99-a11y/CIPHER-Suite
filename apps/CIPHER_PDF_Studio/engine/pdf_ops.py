@@ -2050,6 +2050,7 @@ def compute_resize_place_layout(pdf_bytes: bytes, opts: Optional[Dict] = None) -
     fit_mode = (cfg.get("fit_mode") or "fit").strip().lower()
     if fit_mode not in ("fit", "fill", "stretch"):
         fit_mode = "fit"
+    auto_orient_per_page = bool(cfg.get("auto_orient_per_page", True))
 
     rot_raw = int(round(float(cfg.get("design_rotate") or 0) / 90.0) * 90) % 360
     design_rotate = rot_raw if rot_raw in (0, 90, 180, 270) else 0
@@ -2117,7 +2118,11 @@ def compute_resize_place_layout(pdf_bytes: bytes, opts: Optional[Dict] = None) -
                 dw = max(14.0, orig_w * scale_pct_req / 100.0)
                 dh = max(14.0, orig_h * scale_pct_req / 100.0)
             else:
-                dw, dh = req_dw, req_dh
+                if auto_orient_per_page and abs(orig_w - orig_h) > 1.0 and abs(req_dw - req_dh) > 1.0:
+                    d_lo, d_hi = min(req_dw, req_dh), max(req_dw, req_dh)
+                    dw, dh = (d_lo, d_hi) if orig_h > orig_w else (d_hi, d_lo)
+                else:
+                    dw, dh = req_dw, req_dh
 
             if page_size_mode == "same_as_design":
                 pw, ph = dw, dh
@@ -2219,6 +2224,7 @@ def compute_resize_place_layout(pdf_bytes: bytes, opts: Optional[Dict] = None) -
         "any_overflow": any(p["overflows"] for p in pages_out),
         "design_mode": design_mode,
         "fit_mode": fit_mode,
+        "auto_orient_per_page": auto_orient_per_page,
         "design_rotate": design_rotate,
         "bleed_pt": round(bleed_pt, 2),
         "add_crop_marks": add_crop_marks,

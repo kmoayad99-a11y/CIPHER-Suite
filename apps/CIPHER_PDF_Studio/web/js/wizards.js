@@ -2626,6 +2626,7 @@
                   '</select>' +
                 '</div>' +
               '</div>' +
+              '<label class="check-row" style="margin-top:6px"><input id="rp-auto-orient" type="checkbox" checked /> 🔄 اتجاه تلقائي لكل صفحة (الطولي طولي والعرضي عرضي)</label>' +
             '</div>' +
             '<div id="rp-scale-wrap" class="field-row hidden"><label>نسبة تكبير/تصغير التصميم (%)</label><input id="rp-scale-pct" type="number" min="5" max="500" step="1" value="100" /></div>' +
           '</div>' +
@@ -2767,6 +2768,7 @@
         sync_page_with_design: syncBoth,
         scale_pct: parseFloat(document.getElementById("rp-scale-pct").value || "100") || 100,
         fit_mode: document.getElementById("rp-fit-mode").value,
+        auto_orient_per_page: Boolean(document.getElementById("rp-auto-orient") && document.getElementById("rp-auto-orient").checked),
         design_rotate: 0,
         page_size_mode: pMode,
         page_w_pt: pwPt,
@@ -2891,6 +2893,8 @@
       if (wNum > 0 && hNum > 0) {
         aspect = wNum / hNum;
       }
+      var autoOrientEl = document.getElementById("rp-auto-orient");
+      if (autoOrientEl) autoOrientEl.checked = false;
       document.getElementById("rp-design-preset").value = "custom";
       refreshPreview();
     });

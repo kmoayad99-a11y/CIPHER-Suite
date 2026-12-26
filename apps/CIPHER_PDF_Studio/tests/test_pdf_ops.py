@@ -2268,6 +2268,84 @@ class TestPdfStudioEngine(unittest.TestCase):
                     self.assertLess(im.getpixel((pix.width // 2, int(pix.height * 0.10)))[0], 40)
                     self.assertGreater(im.getpixel((pix.width // 2, int(pix.height * 0.85)))[0], 220)
 
+    def test_27_resize_place_auto_orient_mixed_portrait_landscape_pages(self):
+        # Mixed document: Page 1 Portrait (A5), Page 2 Landscape (A5), Page 3 /Rotate 90 (visually Landscape), Page 4 Square
+        d = pymupdf.open()
+        p1 = d.new_page(width=14.8 * PT_PER_CM, height=21.0 * PT_PER_CM)
+        p1.insert_text(pymupdf.Point(20, 40), "PORTRAIT_P1", fontsize=14)
+        p2 = d.new_page(width=21.0 * PT_PER_CM, height=14.8 * PT_PER_CM)
+        p2.insert_text(pymupdf.Point(20, 40), "LANDSCAPE_P2", fontsize=14)
+        p3 = d.new_page(width=14.8 * PT_PER_CM, height=21.0 * PT_PER_CM)
+        p3.insert_text(pymupdf.Point(20, 40), "ROTATED_LANDSCAPE_P3", fontsize=14)
+        p3.set_rotation(90)
+        p4 = d.new_page(width=15.0 * PT_PER_CM, height=15.0 * PT_PER_CM)
+        p4.insert_text(pymupdf.Point(20, 40), "SQUARE_P4", fontsize=14)
+        mixed_pdf = d.tobytes()
+        d.close()
+
+        # 1) Default auto_orient_per_page=True with A4 Portrait target (21 x 29.7 cm), stretch mode
+        out_auto, meta_auto = pdf_ops.resize_and_place_on_page(mixed_pdf, {
+            "design_mode": "custom",
+            "design_w_pt": 21.0 * PT_PER_CM,
+            "design_h_pt": 29.7 * PT_PER_CM,
+            "sync_page_with_design": True,
+            "fit_mode": "stretch",
+            "add_crop_marks": False,
+            "scope": "all",
+        })
+        self.assertTrue(meta_auto["auto_orient_per_page"])
+        with pymupdf.open(stream=out_auto, filetype="pdf") as od:
+            self.assertEqual(len(od), 4)
+            # Page 1 stays Portrait A4
+            self.assertAlmostEqual(od[0].rect.width, 21.0 * PT_PER_CM, delta=0.5)
+            self.assertAlmostEqual(od[0].rect.height, 29.7 * PT_PER_CM, delta=0.5)
+            # Page 2 stays Landscape A4
+            self.assertAlmostEqual(od[1].rect.width, 29.7 * PT_PER_CM, delta=0.5)
+            self.assertAlmostEqual(od[1].rect.height, 21.0 * PT_PER_CM, delta=0.5)
+            # Page 3 (visually Landscape via /Rotate 90) stays Landscape A4
+            self.assertAlmostEqual(od[2].rect.width, 29.7 * PT_PER_CM, delta=0.5)
+            self.assertAlmostEqual(od[2].rect.height, 21.0 * PT_PER_CM, delta=0.5)
+            # Page 4 (Square) uses requested orientation (21 x 29.7)
+            self.assertAlmostEqual(od[3].rect.width, 21.0 * PT_PER_CM, delta=0.5)
+            self.assertAlmostEqual(od[3].rect.height, 29.7 * PT_PER_CM, delta=0.5)
+
+        # 2) Separate target sheet with page_orientation='auto': Portrait design -> Portrait A4 sheet, Landscape -> Landscape A4 sheet
+        out_sheet, _ = pdf_ops.resize_and_place_on_page(mixed_pdf, {
+            "design_mode": "custom",
+            "design_w_pt": 10.0 * PT_PER_CM,
+            "design_h_pt": 15.0 * PT_PER_CM,
+            "sync_page_with_design": False,
+            "page_size_mode": "preset",
+            "page_w_pt": 21.0 * PT_PER_CM,
+            "page_h_pt": 29.7 * PT_PER_CM,
+            "page_orientation": "auto",
+            "scope": "all",
+        })
+        with pymupdf.open(stream=out_sheet, filetype="pdf") as osd:
+            self.assertAlmostEqual(osd[0].rect.width, 21.0 * PT_PER_CM, delta=0.5)
+            self.assertAlmostEqual(osd[0].rect.height, 29.7 * PT_PER_CM, delta=0.5)
+            self.assertAlmostEqual(osd[0].trimbox.width, 10.0 * PT_PER_CM, delta=0.5)
+            self.assertAlmostEqual(osd[0].trimbox.height, 15.0 * PT_PER_CM, delta=0.5)
+            self.assertAlmostEqual(osd[1].rect.width, 29.7 * PT_PER_CM, delta=0.5)
+            self.assertAlmostEqual(osd[1].rect.height, 21.0 * PT_PER_CM, delta=0.5)
+            self.assertAlmostEqual(osd[1].trimbox.width, 15.0 * PT_PER_CM, delta=0.5)
+            self.assertAlmostEqual(osd[1].trimbox.height, 10.0 * PT_PER_CM, delta=0.5)
+
+        # 3) Explicit override (auto_orient_per_page=False, e.g. user clicked Swap W<->H): forces requested orientation on all pages
+        out_forced, meta_forced = pdf_ops.resize_and_place_on_page(mixed_pdf, {
+            "design_mode": "custom",
+            "design_w_pt": 29.7 * PT_PER_CM,
+            "design_h_pt": 21.0 * PT_PER_CM,
+            "sync_page_with_design": True,
+            "auto_orient_per_page": False,
+            "scope": "all",
+        })
+        self.assertFalse(meta_forced["auto_orient_per_page"])
+        with pymupdf.open(stream=out_forced, filetype="pdf") as ofd:
+            for pg in ofd:
+                self.assertAlmostEqual(pg.rect.width, 29.7 * PT_PER_CM, delta=0.5)
+                self.assertAlmostEqual(pg.rect.height, 21.0 * PT_PER_CM, delta=0.5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
