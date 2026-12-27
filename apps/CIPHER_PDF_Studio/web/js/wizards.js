@@ -1283,7 +1283,8 @@
         '<div class="wiz-section hidden" id="ms-sec-split">' +
           '<h4>طريقة تقسيم الصفحات' + (doc ? (" (" + esc(doc.name) + " — " + doc.page_count + " ص)") : "") + '</h4>' +
           '<div class="radio-stack">' +
-            '<label class="radio-row"><input type="radio" name="sp-mode" value="every_n" checked /> تقسيم كل <input id="sp-every-n" type="number" min="1" value="1" style="width:60px" /> صفحة في ملف</label>' +
+            '<label class="radio-row"><input type="radio" name="sp-mode" value="equal_parts" checked /> تقسيم إلى <input id="sp-num-parts" type="number" min="2" max="' + Math.max(2, doc ? doc.page_count : 2) + '" value="2" style="width:60px" /> أجزاء متساوية</label>' +
+            '<label class="radio-row"><input type="radio" name="sp-mode" value="every_n" /> تقسيم كل <input id="sp-every-n" type="number" min="1" value="1" style="width:60px" /> صفحة في ملف</label>' +
             '<label class="radio-row"><input type="radio" name="sp-mode" value="all_single" /> فصل كل صفحة في ملف مستقل</label>' +
             '<label class="radio-row"><input type="radio" name="sp-mode" value="ranges" /> نطاقات مخصصة: <input id="sp-ranges" type="text" dir="ltr" placeholder="1-3; 4-6; 7-10" style="width:200px" /></label>' +
           '</div>' +
@@ -1379,6 +1380,7 @@
         var outMode = document.getElementById("sp-out-mode").value;
         var splitPayload = {
           split_mode: document.querySelector('input[name="sp-mode"]:checked').value,
+          num_parts: parseInt((document.getElementById("sp-num-parts") && document.getElementById("sp-num-parts").value) || "2", 10) || 2,
           every_n: parseInt(document.getElementById("sp-every-n").value || "1", 10) || 1,
           ranges: document.getElementById("sp-ranges").value
         };
@@ -1394,6 +1396,130 @@
       }
     });
     renderMergeList();
+  }
+
+  // -------------------------------------------------------------------------
+  // 8b. Quick Split PDF into N Equal Parts Dialog
+  // -------------------------------------------------------------------------
+  function openSplitPartsWizard(ctx) {
+    var doc = ctx.doc;
+    if (!doc) return;
+    var totalPages = Math.max(0, parseInt(doc.page_count || 0, 10));
+    var canSplit = totalPages >= 2;
+    var maxParts = Math.max(2, totalPages);
+    var quickOpts = [
+      { n: 2, lbl: "جزئين (2)" },
+      { n: 3, lbl: "3 أجزاء" },
+      { n: 4, lbl: "4 أجزاء" },
+      { n: 5, lbl: "5 أجزاء" },
+      { n: 6, lbl: "6 أجزاء" },
+      { n: 8, lbl: "8 أجزاء" },
+      { n: 10, lbl: "10 أجزاء" }
+    ];
+    var pillsHtml = quickOpts.map(function (opt) {
+      var dis = (!canSplit || opt.n > totalPages) ? " disabled" : "";
+      var act = (canSplit && opt.n === 2) ? " active" : "";
+      return '<button type="button" class="qty-pill' + act + '" data-spq-n="' + opt.n + '"' + dis + '>' + opt.lbl + '</button>';
+    }).join("");
+
+    ctx.openModal("📑", "تقسيم الملف إلى عدة أجزاء",
+      '<div class="wiz-controls">' +
+        '<div class="wiz-section">' +
+          '<h4>' + esc(doc.name) + ' — <span style="color:var(--accent)">' + totalPages + ' صفحة</span></h4>' +
+          '<div class="field-row"><label>اختر عدد الأجزاء السريع</label>' +
+            '<div class="inline-inline" style="flex-wrap:wrap;gap:6px;margin-top:4px">' + pillsHtml + '</div>' +
+          '</div>' +
+          '<div class="field-row" style="margin-top:8px">' +
+            '<label>أو اكتب عدد الأجزاء المطلوب (من 2 إلى ' + maxParts + ')</label>' +
+            '<input id="spq-num-parts" type="number" min="2" max="' + maxParts + '" value="' + (canSplit ? 2 : 1) + '"' + (canSplit ? "" : " disabled") + ' />' +
+          '</div>' +
+        '</div>' +
+
+        '<div class="wiz-section">' +
+          '<h4>توزيع الصفحات على الأجزاء</h4>' +
+          '<div id="spq-preview" style="display:flex;flex-direction:column;gap:5px;max-height:200px;overflow:auto"></div>' +
+          '<div class="hint-mini" style="margin-top:6px">سيتم فتح جميع الأجزاء مباشرة في تبويبات التطبيق دون تعديل الملف الأصلي.</div>' +
+        '</div>' +
+      '</div>',
+      '<span id="spq-err" style="flex:1;color:#fca5a5;font-size:12px"></span>' +
+      '<button type="button" id="spq-run" class="btn-primary"' + (canSplit ? "" : " disabled") + '>تقسيم وفتح الأجزاء الآن</button>',
+      true
+    );
+
+    var inp = document.getElementById("spq-num-parts");
+    var previewBox = document.getElementById("spq-preview");
+    var errEl = document.getElementById("spq-err");
+    var runBtn = document.getElementById("spq-run");
+
+    function getClampedParts() {
+      var v = parseInt(inp.value, 10);
+      if (isNaN(v)) return 0;
+      return v;
+    }
+
+    function updatePreview() {
+      if (!canSplit) {
+        previewBox.innerHTML = '<div class="hint-mini" style="color:#fca5a5">الملف يحتوي على صفحة واحدة فقط ولا يمكن تقسيمه.</div>';
+        runBtn.disabled = true;
+        return;
+      }
+      var k = getClampedParts();
+      var valid = k >= 2 && k <= totalPages;
+      document.querySelectorAll("[data-spq-n]").forEach(function (b) {
+        b.classList.toggle("active", parseInt(b.getAttribute("data-spq-n"), 10) === k);
+      });
+      if (!valid) {
+        errEl.textContent = "أدخل عدداً بين 2 و " + totalPages + ".";
+        previewBox.innerHTML = "";
+        runBtn.disabled = true;
+        return;
+      }
+      errEl.textContent = "";
+      runBtn.disabled = false;
+      var q = Math.floor(totalPages / k);
+      var rem = totalPages % k;
+      var pos = 1;
+      var rows = [];
+      for (var i = 0; i < k; i++) {
+        var sz = q + (i < rem ? 1 : 0);
+        var pFrom = pos;
+        var pTo = pos + sz - 1;
+        pos += sz;
+        rows.push(
+          '<div class="inline-inline" style="background:var(--bg-input);padding:5px 10px;border-radius:7px;justify-content:space-between;font-size:12.5px">' +
+            '<strong>جزء ' + (i + 1) + '</strong>' +
+            '<span>صفحة ' + pFrom + ' – ' + pTo + ' <span style="color:var(--accent);font-weight:700">(' + sz + ' صفحة)</span></span>' +
+          '</div>'
+        );
+      }
+      previewBox.innerHTML = rows.join("");
+    }
+
+    document.querySelectorAll("[data-spq-n]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        if (this.disabled) return;
+        inp.value = this.getAttribute("data-spq-n");
+        updatePreview();
+      });
+    });
+
+    inp.addEventListener("input", updatePreview);
+    inp.addEventListener("change", updatePreview);
+
+    runBtn.addEventListener("click", function () {
+      var k = getClampedParts();
+      if (!canSplit || k < 2 || k > totalPages) return;
+      runBtn.disabled = true;
+      ctx.runOp(
+        "/api/docs/" + doc.doc_id + "/ops/split",
+        { split_mode: "equal_parts", num_parts: k, output_mode: "tabs" },
+        "تم تقسيم الملف إلى " + k + " أجزاء وفتحها في التطبيق!"
+      ).catch(function () {
+        if (document.getElementById("spq-run")) runBtn.disabled = false;
+      });
+    });
+
+    updatePreview();
   }
 
   // -------------------------------------------------------------------------
@@ -3226,6 +3352,7 @@
     openInsertWizard: openInsertWizard,
     openBleedWizard: openBleedWizard,
     openPageToolsWizard: openPageToolsWizard,
+    openSplitPartsWizard: openSplitPartsWizard,
     openMergeSplitWizard: openMergeSplitWizard,
     openSheetManagerWizard: openSheetManagerWizard,
     openPrintDialog: openPrintDialog

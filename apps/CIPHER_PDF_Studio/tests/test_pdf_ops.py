@@ -2346,6 +2346,49 @@ class TestPdfStudioEngine(unittest.TestCase):
                 self.assertAlmostEqual(pg.rect.width, 29.7 * PT_PER_CM, delta=0.5)
                 self.assertAlmostEqual(pg.rect.height, 21.0 * PT_PER_CM, delta=0.5)
 
+    def test_28_split_pdf_into_equal_parts_500_pages(self):
+        import time
+
+        # Build a 500-page PDF and verify fast balanced splitting into 4 and 3 parts
+        d500 = pymupdf.open()
+        for i in range(1, 501):
+            pg = d500.new_page(width=420, height=595)
+            pg.insert_text(pymupdf.Point(20, 40), f"PAGE_{i}", fontsize=12)
+        pdf_500 = d500.tobytes()
+        d500.close()
+
+        t0 = time.perf_counter()
+        parts4, meta4 = pdf_ops.split_pdf(pdf_500, {
+            "split_mode": "equal_parts",
+            "num_parts": 4,
+            "base_name": "كتاب",
+        })
+        dt4 = time.perf_counter() - t0
+        self.assertLess(dt4, 5.0, f"500-page split took too long: {dt4:.2f}s")
+        self.assertEqual(meta4["parts_count"], 4)
+        self.assertEqual([fn for fn, _ in parts4], ["كتاب جزء 1.pdf", "كتاب جزء 2.pdf", "كتاب جزء 3.pdf", "كتاب جزء 4.pdf"])
+        expected_bounds = [(1, 125), (126, 250), (251, 375), (376, 500)]
+        for (fn, pb), (p_start, p_end) in zip(parts4, expected_bounds):
+            with pymupdf.open(stream=pb, filetype="pdf") as pd:
+                self.assertEqual(len(pd), 125)
+                self.assertIn(f"PAGE_{p_start}", pd[0].get_text())
+                self.assertIn(f"PAGE_{p_end}", pd[-1].get_text())
+
+        parts3, meta3 = pdf_ops.split_pdf(pdf_500, {"split_mode": "equal_parts", "num_parts": 3, "base_name": "ملف"})
+        self.assertEqual(meta3["parts_count"], 3)
+        self.assertEqual([p["page_count"] for p in meta3["parts"]], [167, 167, 166])
+
+        # Clamp num_parts > total pages (3 pages / 5 parts -> 3 parts of 1 page)
+        p3 = make_sample_pdf([(300, 400)] * 3, labels=["A", "B", "C"])
+        parts_clamp, meta_clamp = pdf_ops.split_pdf(p3, {"split_mode": "equal_parts", "num_parts": 5})
+        self.assertEqual(meta_clamp["parts_count"], 3)
+        self.assertEqual([p["page_count"] for p in meta_clamp["parts"]], [1, 1, 1])
+
+        # 1-page PDF cannot be split into multiple equal parts
+        p1 = make_sample_pdf([(300, 400)], labels=["ONLY"])
+        with self.assertRaises(ValueError):
+            pdf_ops.split_pdf(p1, {"split_mode": "equal_parts", "num_parts": 2})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,56 +1,56 @@
 {
   "repo": "kmoayad99-a11y/CIPHER-Suite",
-  "release": "v1.0.18",
-  "updated_at": "2026-12-26T08:34:25Z",
+  "release": "v1.0.19",
+  "updated_at": "2026-12-27T13:07:46Z",
   "items": {
     "cipher-pdf-studio": {
       "name": "CIPHER PDF Studio",
-      "version": "1.0.18",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.18/update-cipher-pdf-studio.zip",
-      "sha256": "7d08b35475c4dae6e51ae79b94822bc9094941b043d3693c104ff7878788f6a1",
-      "size_bytes": 477057
+      "version": "1.0.19",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.19/update-cipher-pdf-studio.zip",
+      "sha256": "954aeecd3b0ae9c7a3cc80bd156b2f6c50fc4a852500b1ef488d6015f3228843",
+      "size_bytes": 478786
     },
     "cipher-print": {
       "name": "CIPHER Print",
-      "version": "1.0.18",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.18/update-cipher-print.zip",
-      "sha256": "e042265509f64d2f336b625fc23d07cf2f43126ceac6271af99be0936e427cea",
+      "version": "1.0.19",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.19/update-cipher-print.zip",
+      "sha256": "a70fd07a7a607121fca9d1d79d4baace4ab35c28e0083e0c32d745c6a7b73fd8",
       "size_bytes": 550087
     },
     "cipher-drop": {
       "name": "CIPHER Drop",
-      "version": "1.0.18",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.18/update-cipher-drop.zip",
-      "sha256": "d03463f6d203101d93dfee3180a99b622b3cd3dafe453ebffa43880b5566ae4f",
+      "version": "1.0.19",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.19/update-cipher-drop.zip",
+      "sha256": "309424cc7432d1796d23a7739930bac0ddad4d02876c3397e2e6f419eb09809f",
       "size_bytes": 4517568
     },
     "plugin-print-tools": {
       "name": "CIPHER Print Tools",
-      "version": "1.0.18",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.18/update-plugin-print-tools.zip",
-      "sha256": "619a0a05f4a7f8bbd67fc15e107bf881ebffc5e1a2a3d93cb9b3f3ccad2fa5bd",
+      "version": "1.0.19",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.19/update-plugin-print-tools.zip",
+      "sha256": "dc34fc3aee2f9f474e5bc63363fe1b801ca2df3df9c5727c57017c507cdd4d72",
       "size_bytes": 102051
     },
     "plugin-qr-barcode": {
       "name": "CIPHER QR & Barcode",
-      "version": "1.0.18",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.18/update-plugin-qr-barcode.zip",
-      "sha256": "f67c971cffe8782373c195b59355c7066874df96f72bddee684fac1e3690c439",
-      "size_bytes": 62270
+      "version": "1.0.19",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.19/update-plugin-qr-barcode.zip",
+      "sha256": "2bc70a09916f549a6233fdb0a3c0227ad06440739f04635ff66b30aa7d024485",
+      "size_bytes": 62271
     },
     "plugin-bulk-names": {
       "name": "CIPHER Bulk Names",
-      "version": "1.0.18",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.18/update-plugin-bulk-names.zip",
-      "sha256": "7c860fe774c315a9dba1ca8614c843bb0ae976b43e19f41f89d2cb33b7570162",
+      "version": "1.0.19",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.19/update-plugin-bulk-names.zip",
+      "sha256": "7766cc15f9987d4041d15c4fde7f813e013b128c09be1be0e799276181c566b6",
       "size_bytes": 43530
     },
     "plugin-photo-fix": {
       "name": "CIPHER Photo Fix",
-      "version": "1.0.18",
-      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.18/update-plugin-photo-fix.zip",
-      "sha256": "d362808de712dbf90fe4543248776c3a052e46f98336972547256ec6e5eab7f9",
-      "size_bytes": 58941
+      "version": "1.0.19",
+      "update_url": "https://github.com/kmoayad99-a11y/CIPHER-Suite/releases/download/v1.0.19/update-plugin-photo-fix.zip",
+      "sha256": "5c029ae61801b207416723d907649c112373a576642db05c24170418f1c1e63d",
+      "size_bytes": 58940
     }
   }
 }

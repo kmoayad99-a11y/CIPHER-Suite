@@ -2821,7 +2821,7 @@
       return api("POST", endpoint, payload).then(function (r) {
         var targetDoc = null;
         if (r.created_docs && r.created_docs.length > 0) {
-          targetDoc = r.created_docs[r.created_docs.length - 1];
+          targetDoc = r.created_docs[0];
         } else if (r.updated_doc) {
           targetDoc = r.updated_doc;
         } else if (r.doc) {
@@ -2869,6 +2869,7 @@
       else if (toolName === "insert_pages") wiz.openInsertWizard(ctx);
       else if (toolName === "bleed") wiz.openBleedWizard(ctx);
       else if (toolName === "page_tools") wiz.openPageToolsWizard(ctx);
+      else if (toolName === "split_pdf") wiz.openSplitPartsWizard(ctx);
       else if (toolName === "merge_split") wiz.openMergeSplitWizard(ctx);
       else if (toolName === "sheets_mgr") wiz.openSheetManagerWizard(ctx);
     } catch (err) {

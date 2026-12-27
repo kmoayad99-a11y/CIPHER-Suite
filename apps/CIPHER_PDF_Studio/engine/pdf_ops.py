@@ -1739,11 +1739,12 @@ def merge_pdfs(pdf_bytes_list: List[bytes]) -> Tuple[bytes, Dict]:
 
 
 def split_pdf(pdf_bytes: bytes, opts: Optional[Dict] = None) -> Tuple[List[Tuple[str, bytes]], Dict]:
-    """Split a PDF by page count ('every_n'), custom ranges ('ranges'), or single pages ('all_single')."""
+    """Split a PDF into equal parts ('equal_parts'), by page count ('every_n'), custom ranges ('ranges'), or single pages ('all_single')."""
     cfg = opts or {}
     split_mode = (cfg.get("split_mode") or "every_n").strip().lower()
-    base_name = str(cfg.get("base_name") or "جزء").removesuffix(".pdf").removesuffix(".PDF")
+    base_name = str(cfg.get("base_name") or "ملف").removesuffix(".pdf").removesuffix(".PDF").strip() or "ملف"
     outputs: List[Tuple[str, bytes]] = []
+    parts_meta: List[Dict] = []
 
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as src_doc:
         n_pages = len(src_doc)
@@ -1751,7 +1752,18 @@ def split_pdf(pdf_bytes: bytes, opts: Optional[Dict] = None) -> Tuple[List[Tuple
             raise ValueError("المستند فارغ.")
 
         groups: List[List[int]] = []
-        if split_mode == "all_single":
+        if split_mode == "equal_parts":
+            if n_pages < 2:
+                raise ValueError("الملف يحتوي على صفحة واحدة فقط ولا يمكن تقسيمه.")
+            req_parts = max(2, int(cfg.get("num_parts") or 2))
+            k = min(req_parts, n_pages)
+            q, rem = divmod(n_pages, k)
+            pos = 0
+            for i in range(k):
+                sz = q + (1 if i < rem else 0)
+                groups.append(list(range(pos, pos + sz)))
+                pos += sz
+        elif split_mode == "all_single":
             groups = [[i] for i in range(n_pages)]
         elif split_mode == "ranges":
             raw_groups = [g.strip() for g in str(cfg.get("ranges") or "").split(";") if g.strip()]
@@ -1767,13 +1779,29 @@ def split_pdf(pdf_bytes: bytes, opts: Optional[Dict] = None) -> Tuple[List[Tuple
                 groups.append(list(range(start, min(n_pages, start + step))))
 
         for gi, g_indices in enumerate(groups, start=1):
+            if not g_indices:
+                continue
             part_doc = pymupdf.open()
-            for idx in g_indices:
-                part_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
-            outputs.append((f"{base_name}_part{gi}.pdf", part_doc.tobytes(garbage=3, deflate=True)))
+            run_start = run_end = g_indices[0]
+            for idx in g_indices[1:]:
+                if idx == run_end + 1:
+                    run_end = idx
+                else:
+                    part_doc.insert_pdf(src_doc, from_page=run_start, to_page=run_end)
+                    run_start = run_end = idx
+            part_doc.insert_pdf(src_doc, from_page=run_start, to_page=run_end)
+            part_name = f"{base_name} جزء {gi}.pdf"
+            outputs.append((part_name, part_doc.tobytes(garbage=2, deflate=True)))
+            parts_meta.append({
+                "part": gi,
+                "name": part_name,
+                "page_count": len(g_indices),
+                "from_page": g_indices[0] + 1,
+                "to_page": g_indices[-1] + 1,
+            })
             part_doc.close()
 
-    return outputs, {"parts_count": len(outputs)}
+    return outputs, {"parts_count": len(outputs), "parts": parts_meta}
 
 
 def extract_pages_pdf(pdf_bytes: bytes, pages_1based: List[int]) -> bytes:

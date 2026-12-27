@@ -253,6 +253,16 @@ class TestServerApi(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(base64.b64decode(sp_zip["zip_base64"])), "r") as zf:
             self.assertEqual(len(zf.namelist()), 2)
 
+        # Split into N equal parts and open directly in app tabs (6 pages -> 4 parts: 2, 2, 1, 1)
+        _, sp_eq = self.req_json("POST", f"/api/docs/{did}/ops/split", {
+            "split_mode": "equal_parts", "num_parts": 4, "output_mode": "tabs"
+        })
+        self.assertEqual(len(sp_eq["created_docs"]), 4)
+        self.assertEqual([d["page_count"] for d in sp_eq["created_docs"]], [2, 2, 1, 1])
+        self.assertTrue(sp_eq["created_docs"][0]["name"].endswith("جزء 1.pdf"))
+        for cd in sp_eq["created_docs"]:
+            self.req_json("DELETE", f"/api/docs/{cd['doc_id']}")
+
         # Close created doc
         _, cl_op = self.req_json("DELETE", f"/api/docs/{sr_did}")
         self.assertTrue(cl_op["ok"])
