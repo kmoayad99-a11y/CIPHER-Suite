@@ -539,8 +539,10 @@
         <option value="short_edge"${ov.two_sided === "short_edge" ? " selected" : ""}>${escapeHtml(t("opt_short_edge_short"))}</option>
       `;
 
+      const globalStaple = state.settings.staple || "none";
+      const inheritStapleLabel = globalStaple !== "none" ? ("★ " + stapleLabel(globalStaple)) : t("inherit_tray");
       const stapleHtml =
-        `<option value="">${escapeHtml(t("inherit_tray"))}</option>` +
+        `<option value="">${escapeHtml(inheritStapleLabel)}</option>` +
         stapleOpts.map((k) => `<option value="${k}"${ov.staple === k ? " selected" : ""}>${escapeHtml(stapleLabel(k))}</option>`).join("");
 
       const trayHtml =
@@ -577,7 +579,7 @@
           <select class="cell-select cell-duplex ${ov.two_sided ? "has-override" : ""}">${duplexHtml}</select>
         </td>
         <td class="col-staple">
-          <select class="cell-select cell-staple ${ov.staple ? "has-override" : ""}">${stapleHtml}</select>
+          <select class="cell-select cell-staple ${(ov.staple || globalStaple !== "none") ? "has-override" : ""}">${stapleHtml}</select>
         </td>
         <td class="col-copies">
           <input type="number" min="1" max="999" class="cell-input cell-copies ${ov.copies ? "has-override" : ""}"
@@ -2509,9 +2511,9 @@
 
     $("printerSelect").addEventListener("change", async (e) => {
       const name = e.target.value;
-      const res = await api().sync_from_printer(name);
+      const res = await api().select_printer(name);
       if (res && res.ok) {
-        applySyncedResult(res, true);
+        applySyncedResult(res, false);
       } else {
         const r2 = await api().update_settings({ printer: name, tray: "" });
         if (r2) { state.settings = r2.settings; state.totals = r2.totals; }

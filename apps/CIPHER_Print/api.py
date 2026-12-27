@@ -319,6 +319,31 @@ class BatchPrintAPI:
     def get_printer_status(self, printer_name: str) -> dict[str, Any]:
         return get_printer_capabilities(printer_name, include_pt=False)
 
+    def select_printer(self, printer_name: str = "") -> dict[str, Any]:
+        """Switch active printer while preserving the user's chosen batch settings (staple, duplex, copies, etc.)."""
+        target = str(printer_name or "").strip()
+        if not target:
+            return {"ok": False, "error": "No printer selected"}
+        p_caps = get_printer_capabilities(target, include_pt=True)
+        valid_bins = {b["name"].lower() for b in p_caps.get("bins", [])}
+        avail_staples = set(p_caps.get("staple_options") or ["none"])
+        with self._lock:
+            self._settings["printer"] = target
+            cur_tray = str(self._settings.get("tray", "") or "").strip()
+            if cur_tray and valid_bins and cur_tray.lower() not in valid_bins:
+                self._settings["tray"] = ""
+            cur_staple = str(self._settings.get("staple", "none") or "none").lower()
+            if cur_staple != "none":
+                if not p_caps.get("staple_supported") or (avail_staples and cur_staple not in avail_staples):
+                    self._settings["staple"] = "none"
+            self._save_settings()
+        return {
+            "ok": True,
+            "settings": dict(self._settings),
+            "totals": self._compute_totals(),
+            "printer_caps": p_caps,
+        }
+
     def sync_from_printer(self, printer_name: str = "") -> dict[str, Any]:
         """Pull live defaults (1-sided/2-sided, staple, orientation, paper size, tray, color) from the Windows printer driver."""
         target = printer_name or self._settings.get("printer", "")
@@ -1945,8 +1970,12 @@ class BatchPrintAPI:
                             dm_vals = _parse_devmode_to_app_settings(item_printer, item_dm_bytes, dm_caps)
                             for dk in ("tray", "paper_size", "two_sided", "staple", "color_mode"):
                                 if not str(ov_dict.get(dk) or "").strip():
-                                    if dk in dm_vals and dm_vals[dk] not in (None, ""):
-                                        print_eff[dk] = dm_vals[dk]
+                                    dv = dm_vals.get(dk)
+                                    # Never let an unstapled per-file DEVMODE (saved for tray/cardstock) wipe an active Global Staple!
+                                    if dk == "staple" and str(dv or "none").lower() == "none" and str(print_eff.get("staple") or "none").lower() != "none":
+                                        continue
+                                    if dv not in (None, ""):
+                                        print_eff[dk] = dv
                                     elif dk == "tray":
                                         print_eff["tray"] = ""
 

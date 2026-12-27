@@ -156,7 +156,21 @@ _PSK_STAPLE_MAP = {
     "dual_top": "psk:StapleDualTop",
     "saddle": "psk:SaddleStitch",
 }
-_PSK_STAPLE_REV = {v: k for k, v in _PSK_STAPLE_MAP.items()}
+_PSK_STAPLE_REV = {
+    **{v: k for k, v in _PSK_STAPLE_MAP.items()},
+    # RICOH PCL 6 native UI defaults to Slant corner staples
+    "ns0000:TopLeftSlant": "top_left",
+    "ns0000:TopRightSlant": "top_right",
+}
+
+_RICOH_PJL_STAPLE_MAP = {
+    "top_left": "LEFTTOP",
+    "top_right": "RIGHTTOP",
+    "dual_left": "LEFT2PORT",
+    "dual_right": "RIGHT2PORT",
+    "dual_top": "TOP2PORT",
+    "saddle": "CENTERTWO",
+}
 
 _EF_STAPLE_MAP = {
     "none": "ns0000:False",
@@ -333,9 +347,9 @@ def _probe_printticket_capabilities(printer_name: str) -> dict[str, Any]:
         "staple_options": ["none"],
     }
     hpt = ctypes.c_void_p()
+    probed_ok = False
     try:
         if _prntvpt.PTOpenProvider(printer_name, 1, ctypes.byref(hpt)) != 0:
-            _PT_CAPS_CACHE[printer_name] = res
             return res
         st = ctypes.c_void_p()
         if _ole32.CreateStreamOnHGlobal(None, True, ctypes.byref(st)) != 0:
@@ -348,6 +362,7 @@ def _probe_printticket_capabilities(printer_name: str) -> dict[str, Any]:
         res["pt_ns0000"] = m_ns.group(1) if m_ns else ""
 
         root = ET.fromstring(xml_txt)
+        probed_ok = True
         has_ricoh_dir = False
         has_psk_duplex = False
         has_ef_duplex = False
@@ -399,7 +414,8 @@ def _probe_printticket_capabilities(printer_name: str) -> dict[str, Any]:
             except Exception:
                 pass
 
-    _PT_CAPS_CACHE[printer_name] = res
+    if probed_ok:
+        _PT_CAPS_CACHE[printer_name] = res
     return res
 
 
@@ -788,6 +804,13 @@ def build_synced_devmode_bytes(
     base_two_sided = str(base_parsed.get("two_sided", "one_sided") or "one_sided").lower()
     base_staple = str(base_parsed.get("staple", "none") or "none").lower()
     base_driver_staple_raw = str(base_parsed.get("driver_staple_raw", "") or "")
+    # If the user requested stapling but cached caps missed stapler detection (e.g. brief offline startup), probe fresh once.
+    if staple != "none" and not caps.get("staple_supported"):
+        _PT_CAPS_CACHE.pop(printer_name, None)
+        fresh_pt = _probe_printticket_capabilities(printer_name)
+        if fresh_pt.get("staple_supported"):
+            caps = dict(caps)
+            caps.update(fresh_pt)
     # Preserve Canon-specific stapler modes chosen in Printer Preferences (e.g. 1LowLeftS, 2Low, StapleFree)
     # when the App dropdown only shows "none" because those modes are not in the 6-item UI list.
     preserve_unmapped_driver_staple = bool(base_driver_staple_raw) and (staple == "none") and (base_staple == "none")
@@ -931,9 +954,13 @@ def build_synced_devmode_bytes(
             s_opt = s_map.get(staple, s_map["none"])
             if s_feat and s_opt:
                 features.append(f'<psf:Feature name="{s_feat}"><psf:Option name="{s_opt}"/></psf:Feature>')
-                if s_schema == "ef" and staple == "saddle":
-                    # Canon Fiery PPD requires *EFFold Crease (Saddle fold) whenever *EFStapler Stitch is selected
-                    features.append('<psf:Feature name="ns0000:DocumentEFFold"><psf:Option name="ns0000:Crease"/></psf:Feature>')
+                if s_schema == "ef" and staple != "none":
+                    # Canon Fiery requires collated sorting (not Group) for stapled sets
+                    if str(eff.get("collation", "sets") or "sets").lower() != "pages":
+                        features.append('<psf:Feature name="ns0000:DocumentEFSort"><psf:Option name="ns0000:Collate"/></psf:Feature>')
+                    if staple == "saddle":
+                        # Canon Fiery PPD requires *EFFold Crease (Saddle fold) whenever *EFStapler Stitch is selected
+                        features.append('<psf:Feature name="ns0000:DocumentEFFold"><psf:Option name="ns0000:Crease"/></psf:Feature>')
 
         # 3. ORIENTATION
         orient_opt = "psk:Landscape" if is_land else "psk:Portrait"
@@ -1122,9 +1149,12 @@ def open_printer_properties_and_sync(
             if save_global:
                 _save_synced_devmode(printer_name, new_dm)
             synced = _parse_devmode_to_app_settings(printer_name, new_dm, caps)
-            # Only overwrite app orientation if user explicitly changed orientation inside the dialog;
-            # keep smart "auto" intact when user only adjusted tray/duplex/staple/media!
+            # Only overwrite app orientation or staple if user explicitly changed them inside the dialog
             try:
+                if dm_in_bytes:
+                    old_parsed = _parse_devmode_to_app_settings(printer_name, dm_in_bytes, caps)
+                    if old_parsed.get("staple", "none") == synced.get("staple", "none") and old_parsed.get("driver_staple_raw") == synced.get("driver_staple_raw"):
+                        synced.pop("staple", None)
                 old_orient_dm = struct.unpack_from("<h", dm_in_bytes, 76)[0] if dm_in_bytes and len(dm_in_bytes) >= 78 else None
                 new_orient_dm = struct.unpack_from("<h", new_dm, 76)[0] if len(new_dm) >= 78 else None
                 if old_orient_dm is not None and new_orient_dm == old_orient_dm:
@@ -1843,6 +1873,58 @@ def _spool_raw_files_as_single_job(
             pass
 
 
+def _resolve_ricoh_pjl_staple_fallback(
+    printer_name: str,
+    staple: str,
+    raw_dm: bytes | None,
+    caps: dict[str, Any],
+) -> str | None:
+    """RICOH PCL 6's PrintTicket validator lacks a right-binding duplex option and silently resets
+    `dual_right` (with 2-sided) and `saddle` back to `@PJL SET STAPLE = OFF`. Detect that silent drop
+    so we can patch the PJL header directly before streaming RAW to the printer."""
+    st = str(staple or "none").strip().lower()
+    if st == "none" or not raw_dm or caps.get("pt_duplex_schema") != "ricoh":
+        return None
+    actual = str(_parse_devmode_to_app_settings(printer_name, raw_dm, caps).get("staple", "none") or "none").lower()
+    if actual == st:
+        return None
+    return _RICOH_PJL_STAPLE_MAP.get(st)
+
+
+def _patch_ricoh_pjl_staple(prn_path: str, pjl_token: str) -> bool:
+    """Patch `@PJL SET STAPLE = ...` inside the ASCII PJL header (strictly before `@PJL ENTER LANGUAGE`)."""
+    if not pjl_token or not os.path.isfile(prn_path):
+        return False
+    try:
+        with open(prn_path, "rb") as fh:
+            head = fh.read(32768)
+        enter_idx = head.find(b"@PJL ENTER LANGUAGE")
+        if enter_idx < 0:
+            return False
+        hdr = head[:enter_idx]
+        repl = f"@PJL SET STAPLE = {pjl_token}".encode("ascii")
+        new_hdr, n_sub = re.subn(rb"(?im)^@PJL\s+SET\s+STAPLE\s*=[^\r\n]*", repl, hdr, count=1)
+        if n_sub == 0:
+            new_hdr = hdr + repl + b"\r\n"
+        if pjl_token == "CENTERTWO" and not re.search(rb"(?im)^@PJL\s+SET\s+OUTBIN\s*=", new_hdr):
+            new_hdr = new_hdr + b"@PJL SET OUTBIN = FINISHERBOOKLET\r\n"
+        if new_hdr == hdr:
+            return False
+        tmp_path = prn_path + ".patched"
+        with open(prn_path, "rb") as src_fh, open(tmp_path, "wb") as dst_fh:
+            dst_fh.write(new_hdr)
+            src_fh.seek(enter_idx)
+            while True:
+                chunk = src_fh.read(262144)
+                if not chunk:
+                    break
+                dst_fh.write(chunk)
+        os.replace(tmp_path, prn_path)
+        return True
+    except Exception:
+        return False
+
+
 def _log_print_devmode_debug(
     printer_name: str,
     job_title: str,
@@ -1850,6 +1932,7 @@ def _log_print_devmode_debug(
     raw_dm: bytes | None,
     caps: dict[str, Any],
     has_item_dm: bool,
+    pjl_staple_override: str | None = None,
 ) -> None:
     """Append a concise 1-line diagnostic record to %APPDATA%\\BatchPrint\\last_print_debug.log (max 60 lines)."""
     try:
@@ -1864,8 +1947,8 @@ def _log_print_devmode_debug(
             f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | job={job_title!r} | printer={printer_name!r} | "
             f"src={'ITEM_DM' if has_item_dm else 'GLOBAL_DM'} | dm_len={len(raw_dm) if raw_dm else 0} | "
             f"dm_orient={dm_orient} dm_src={dm_src} | "
-            f"dm_parsed={{media={parsed.get('media_type')}, tray={parsed.get('tray')}, dup={parsed.get('two_sided')}, paper={parsed.get('paper_size')}, nup={parsed.get('driver_nup', 1)}, booklet={parsed.get('driver_booklet', False)}}} | "
-            f"eff={{tray={eff.get('tray')}, dup={eff.get('two_sided')}, orient={eff.get('orientation')}, paper={eff.get('paper_size')}, nup={eff.get('pages_per_sheet', 1)}}}\n"
+            f"dm_parsed={{media={parsed.get('media_type')}, tray={parsed.get('tray')}, dup={parsed.get('two_sided')}, staple={parsed.get('staple')}, paper={parsed.get('paper_size')}, nup={parsed.get('driver_nup', 1)}, booklet={parsed.get('driver_booklet', False)}}} | "
+            f"eff={{tray={eff.get('tray')}, dup={eff.get('two_sided')}, staple={eff.get('staple')}, pjl_fix={pjl_staple_override}, orient={eff.get('orientation')}, paper={eff.get('paper_size')}, nup={eff.get('pages_per_sheet', 1)}}}\n"
         )
         prev: list[str] = []
         if os.path.isfile(log_path):
@@ -1935,8 +2018,12 @@ def _build_entry_segments(
         force_simplex=use_manual_duplex,
         base_dm_override=base_dm_override,
     )
+    pjl_staple_fix = _resolve_ricoh_pjl_staple_fallback(printer_name, staple, raw_dm, caps)
     if not output_file:
-        _log_print_devmode_debug(printer_name, job_title, eff, raw_dm, caps, has_item_dm=bool(base_dm_override))
+        _log_print_devmode_debug(
+            printer_name, job_title, eff, raw_dm, caps,
+            has_item_dm=bool(base_dm_override), pjl_staple_override=pjl_staple_fix,
+        )
 
     if not grayscale and str(eff.get("color_mode", "auto") or "auto").lower() == "auto" and raw_dm and len(raw_dm) >= 94:
         try:
@@ -1980,6 +2067,7 @@ def _build_entry_segments(
             if not raw_dm_copies:
                 devmode_copies = _configure_fallback_devmode(printer_name, eff, caps, dm_first_landscape, force_simplex=use_manual_duplex)
                 devmode_copies.Copies = max(1, min(999, int(copies)))
+            pjl_staple_copies = _resolve_ricoh_pjl_staple_fallback(printer_name, staple, raw_dm_copies, caps) or pjl_staple_fix
             return [{
                 "page_sources": [(pdf_path, list(base_pages))],
                 "page_count_emitted": len(base_pages),
@@ -1992,6 +2080,7 @@ def _build_entry_segments(
                 "isolated": True,
                 "manual_duplex": False,
                 "merge_key": None,
+                "pjl_staple_override": pjl_staple_copies,
             }]
         segs: list[dict[str, Any]] = []
         for c_idx in range(1, copies + 1):
@@ -2008,6 +2097,7 @@ def _build_entry_segments(
                 "isolated": True,
                 "manual_duplex": False,
                 "merge_key": None,
+                "pjl_staple_override": pjl_staple_fix,
             })
         return segs
 
@@ -2116,6 +2206,7 @@ def _coalesce_batch_segments(raw_segments: list[dict[str, Any]]) -> list[dict[st
                 "isolated": seg["isolated"],
                 "manual_duplex": seg["manual_duplex"],
                 "merge_key": seg["merge_key"],
+                "pjl_staple_override": seg.get("pjl_staple_override"),
             })
     return merged
 
@@ -2162,10 +2253,11 @@ def print_batch_to_windows_printer(
 
     segments = _coalesce_batch_segments(raw_segments)
     has_manual = any(s["manual_duplex"] for s in segments)
+    needs_pjl_patch = any(s.get("pjl_staple_override") for s in segments)
     total_emitted = sum(int(s.get("page_count_emitted", 0)) for s in segments)
 
     # Case 1: Entire batch collapsed into ONE continuous segment (e.g. 1,000-page PDF, 200 images, or 10 A4 files)
-    if len(segments) == 1 and not has_manual:
+    if len(segments) == 1 and not has_manual and not (needs_pjl_patch and supports_raw_multi):
         seg = segments[0]
         _send_page_sources_to_gdi(
             seg["page_sources"],
@@ -2210,6 +2302,8 @@ def print_batch_to_windows_printer(
                             progress_total=total_emitted,
                         )
                         sent_offset += int(seg.get("page_count_emitted", 0))
+                        if seg.get("pjl_staple_override") and os.path.isfile(seg_prn):
+                            _patch_ricoh_pjl_staple(seg_prn, seg["pjl_staple_override"])
                         if os.path.isfile(seg_prn) and os.path.getsize(seg_prn) > 0:
                             with open(seg_prn, "rb") as in_fh:
                                 while True:
@@ -2251,6 +2345,8 @@ def print_batch_to_windows_printer(
                             progress_total=total_emitted,
                         )
                         sent_offset += int(seg.get("page_count_emitted", 0))
+                        if seg.get("pjl_staple_override") and os.path.isfile(seg_prn):
+                            _patch_ricoh_pjl_staple(seg_prn, seg["pjl_staple_override"])
                         if os.path.isfile(seg_prn) and os.path.getsize(seg_prn) > 0:
                             _stream_prn_into_handle(h, seg_prn, cancel_event=cancel_event)
                         try:

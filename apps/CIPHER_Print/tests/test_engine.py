@@ -514,6 +514,68 @@ def run_all_tests() -> None:
             assert r_res["spool_jobs"] == 1 and r_res["segments"] == 2 and r_res["mode"] == "single_raw_multi_seg", r_res
             r_txt = open(r_out, "rb").read().decode("latin1", errors="ignore")
             assert r_txt.count("@PJL SET STAPLE = LEFTTOP") == 2 and r_txt.count("@PJL SET QTY = 5") == 2
+
+            # 17. RICOH duplex + dual_right (Arabic 2-staple right) & saddle PJL repair, stale caps recovery, and select_printer staple preservation
+            r_dr1 = os.path.join(td, "ricoh_duplex_dual_right_1.prn")
+            eff_dr = dict(eff_fast, two_sided="long_edge", staple="dual_right", copies=3)
+            r_dr_res = print_batch_to_windows_printer(
+                [{"pdf_path": pdf_path, "page_indices": [0, 1, 2], "first_landscape": False, "eff": eff_dr, "job_title": "ArabicDuplex.pdf"}],
+                ricoh_name,
+                output_file=r_dr1,
+            )
+            assert r_dr_res["spool_jobs"] == 1 and r_dr_res["mode"] == "single_raw_multi_seg", r_dr_res
+            dr_txt = open(r_dr1, "rb").read().decode("latin1", errors="ignore")
+            assert "@PJL SET STAPLE = RIGHT2PORT" in dr_txt and "@PJL SET DUPLEX = ON" in dr_txt and "@PJL SET QTY = 3" in dr_txt, "RICOH duplex+dual_right dropped staple!"
+            assert "@PJL SET STAPLE = OFF" not in dr_txt
+
+            # Multi-file RICOH duplex + dual_right batch -> every file gets RIGHT2PORT
+            r_dr2 = os.path.join(td, "ricoh_duplex_dual_right_2.prn")
+            print_batch_to_windows_printer(
+                [
+                    {"pdf_path": pdf_path, "page_indices": [0, 1, 2], "first_landscape": False, "eff": dict(eff_dr, copies=1), "job_title": "A1.pdf"},
+                    {"pdf_path": pdf_path, "page_indices": [0, 1, 2], "first_landscape": False, "eff": dict(eff_dr, copies=1), "job_title": "A2.pdf"},
+                ],
+                ricoh_name,
+                output_file=r_dr2,
+            )
+            dr2_txt = open(r_dr2, "rb").read().decode("latin1", errors="ignore")
+            assert dr2_txt.count("@PJL SET STAPLE = RIGHT2PORT") == 2 and dr2_txt.count("@PJL SET DUPLEX = ON") == 2
+
+            # RICOH saddle stitch -> CENTERTWO + FINISHERBOOKLET
+            r_sad = os.path.join(td, "ricoh_saddle.prn")
+            print_batch_to_windows_printer(
+                [{"pdf_path": pdf_path, "page_indices": [0, 1, 2], "first_landscape": False, "eff": dict(eff_fast, staple="saddle"), "job_title": "Bk.pdf"}],
+                ricoh_name,
+                output_file=r_sad,
+            )
+            sad_txt = open(r_sad, "rb").read().decode("latin1", errors="ignore")
+            assert "@PJL SET STAPLE = CENTERTWO" in sad_txt and "@PJL SET OUTBIN = FINISHERBOOKLET" in sad_txt
+
+            # Stale cached caps (staple_supported=False) automatically re-probes when user requests stapling
+            from engine.printer import _PT_CAPS_CACHE
+            stale_caps = dict(get_printer_capabilities(ricoh_name, include_pt=True), staple_supported=False, staple_schema="none", staple_feature="")
+            _PT_CAPS_CACHE[ricoh_name] = {"staple_supported": False}
+            dm_rec = build_synced_devmode_bytes(ricoh_name, dict(eff_fast, staple="top_left"), stale_caps, first_page_landscape=False)
+            p_rec = _parse_devmode_to_app_settings(ricoh_name, dm_rec, get_printer_capabilities(ricoh_name, include_pt=True))
+            assert p_rec.get("staple") == "top_left", f"Stale caps dropped staple: {p_rec}"
+
+            # select_printer preserves chosen staple & duplex when switching between stapling printers
+            from api import BatchPrintAPI
+            bp_sw = BatchPrintAPI()
+            orig_s2 = dict(bp_sw._settings)
+            try:
+                bp_sw._settings["printer"] = ricoh_name
+                bp_sw._settings["staple"] = "dual_right"
+                bp_sw._settings["two_sided"] = "long_edge"
+                if canon_name:
+                    sw_res = bp_sw.select_printer(canon_name)
+                    assert sw_res["ok"] and sw_res["settings"]["staple"] == "dual_right" and sw_res["settings"]["two_sided"] == "long_edge", sw_res
+                sw_back = bp_sw.select_printer(ricoh_name)
+                assert sw_back["ok"] and sw_back["settings"]["staple"] == "dual_right" and sw_back["settings"]["two_sided"] == "long_edge", sw_back
+            finally:
+                bp_sw._settings = orig_s2
+                bp_sw._save_settings()
+            print("[PASS] RICOH duplex+dual_right & saddle PJL repair, stale caps recovery, and select_printer staple preservation")
         print("[PASS] High-speed pipeline (zero-copy PDF, JPEG passthrough, BI_JPEG, RICOH gray8 + HW copies, cancel)")
 
         print("\nALL TESTS PASSED SUCCESSFULLY!")
