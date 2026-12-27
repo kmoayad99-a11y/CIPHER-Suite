@@ -13,9 +13,9 @@ FORMAT_GROUPS: dict[str, set[str]] = {
         ".tif", ".tiff", ".webp", ".ico", ".emf", ".wmf",
         ".heic", ".heif", ".avif", ".ppm", ".pgm", ".pbm",
     },
-    "word": {".docx", ".doc", ".docm", ".rtf", ".odt"},
+    "word": {".docx", ".doc", ".docm", ".dotx", ".rtf", ".odt"},
     "excel": {".xlsx", ".xlsm", ".xls", ".ods"},
-    "powerpoint": {".pptx", ".ppt", ".pps", ".ppsx", ".odp"},
+    "powerpoint": {".pptx", ".ppt", ".pptm", ".pps", ".ppsx", ".ppsm", ".potx", ".odp"},
     "email": {".eml", ".msg"},
     "web": {".html", ".htm", ".xhtml", ".mht", ".mhtml", ".svg", ".md", ".markdown"},
     "text": {
@@ -27,6 +27,23 @@ FORMAT_GROUPS: dict[str, set[str]] = {
 }
 
 ALL_SUPPORTED_EXTENSIONS: set[str] = set().union(*FORMAT_GROUPS.values())
+
+
+def win_long_path(path: str) -> str:
+    """Return Windows extended-length path (\\\\?\\...) when needed so paths >=260 chars never fail."""
+    if os.name != "nt" or not path:
+        return path
+    abs_p = os.path.abspath(path)
+    if abs_p.startswith("\\\\?\\") or len(abs_p) < 240:
+        return abs_p
+    if abs_p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_p[2:]
+    return "\\\\?\\" + abs_p
+
+
+def is_office_lock_file(path: str) -> bool:
+    """True for hidden Office owner/lock temp files (~$doc.docx, ~$deck.pptx)."""
+    return os.path.basename(str(path or "")).startswith("~$")
 
 
 def get_extension(path: str) -> str:
@@ -102,7 +119,7 @@ def build_file_dialog_filters() -> tuple[str, ...]:
     return (
         f"All Supported Documents ({exts})",
         "PDF and XPS (*.pdf;*.xps;*.oxps)",
-        "Office Documents (*.docx;*.doc;*.docm;*.rtf;*.odt;*.xlsx;*.xlsm;*.xls;*.ods;*.pptx;*.ppt;*.ppsx)",
+        "Office Documents (*.docx;*.doc;*.docm;*.dotx;*.rtf;*.odt;*.xlsx;*.xlsm;*.xls;*.ods;*.pptx;*.ppt;*.pptm;*.pps;*.ppsx;*.ppsm;*.potx;*.odp)",
         "Images (*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.ico;*.emf;*.wmf)",
         "Web Text and Email (*.html;*.htm;*.md;*.svg;*.txt;*.csv;*.log;*.json;*.xml;*.eml;*.msg)",
         "Archives (*.zip)",

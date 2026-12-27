@@ -578,6 +578,77 @@ def run_all_tests() -> None:
             print("[PASS] RICOH duplex+dual_right & saddle PJL repair, stale caps recovery, and select_printer staple preservation")
         print("[PASS] High-speed pipeline (zero-copy PDF, JPEG passthrough, BI_JPEG, RICOH gray8 + HW copies, cancel)")
 
+        # 18. Word & PowerPoint resilience: exact PPTX slide count, <Pages>0</Pages> guard, >300-char paths, all-hidden slides, lock-file filter, concurrent PPTX COM
+        from engine.converter import _pdf_page_count, shutdown_converters
+        from engine.formats import is_office_lock_file, win_long_path
+
+        assert is_office_lock_file(r"C:\docs\~$worksheet.docx") is True
+        assert is_office_lock_file(r"C:\docs\worksheet.docx") is False
+
+        # DOCX with stale <Pages>0</Pages> in docProps/app.xml must NEVER report 0 pages
+        zero_pg_docx = os.path.join(td, "zero_meta.docx")
+        dz = docx.Document()
+        dz.add_paragraph("Content page one with real Arabic text ورقة عمل")
+        dz.save(zero_pg_docx)
+        with zipfile.ZipFile(zero_pg_docx, "r") as zin:
+            items_z = {nm: zin.read(nm) for nm in zin.namelist()}
+        items_z["docProps/app.xml"] = b'<?xml version="1.0" encoding="UTF-8"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Pages>0</Pages></Properties>'
+        with zipfile.ZipFile(zero_pg_docx, "w") as zout:
+            for nm, bdata in items_z.items():
+                zout.writestr(nm, bdata)
+        az = analyze_file(zero_pg_docx)
+        assert az["error"] is None and az["pages"] >= 1, az
+
+        # Build a 4-slide PPTX and a 3-slide all-hidden PPTX + test long (>300 char) paths on BOTH Word & PowerPoint!
+        from pptx import Presentation
+        prs4 = Presentation()
+        for si in range(4):
+            sl = prs4.slides.add_slide(prs4.slide_layouts[1])
+            sl.shapes.title.text = f"Slide {si + 1}"
+        p_ppt4 = os.path.join(td, "deck4.pptx")
+        prs4.save(p_ppt4)
+        ap4 = analyze_file(p_ppt4)
+        assert ap4["error"] is None and ap4["pages"] == 4 and ap4["estimated"] is False, ap4
+
+        # All-hidden 3-slide PPTX (previously crashed PowerPoint SaveAs(32)!)
+        prs_hid = Presentation()
+        for si in range(3):
+            sl = prs_hid.slides.add_slide(prs_hid.slide_layouts[1])
+            sl.shapes.title.text = f"Hidden Slide {si + 1}"
+            sl._element.set("show", "0")
+        p_hid = os.path.join(td, "all_hidden.pptx")
+        prs_hid.save(p_hid)
+        hid_pdf, _ = convert_to_pdf(p_hid, os.path.join(td, "c_hid"))
+        assert _pdf_page_count(hid_pdf) == 3, f"Expected 3 pages from all-hidden PPTX, got {_pdf_page_count(hid_pdf)}"
+
+        # Long paths (>300 chars) for BOTH .docx and .pptx
+        deep_dir = os.path.join(td, "a" * 65, "b" * 65, "c" * 65, "d" * 65)
+        os.makedirs(win_long_path(deep_dir), exist_ok=True)
+        long_docx = os.path.join(deep_dir, "long_arabic_worksheet.docx")
+        long_pptx = os.path.join(deep_dir, "long_arabic_presentation.pptx")
+        dz.save(win_long_path(long_docx))
+        prs4.save(win_long_path(long_pptx))
+        assert len(long_pptx) > 290
+        assert analyze_file(long_docx)["error"] is None and analyze_file(long_docx)["pages"] >= 1
+        assert analyze_file(long_pptx)["error"] is None and analyze_file(long_pptx)["pages"] == 4
+        ld_pdf, _ = convert_to_pdf(long_docx, os.path.join(td, "c_ld"))
+        lp_pdf, _ = convert_to_pdf(long_pptx, os.path.join(td, "c_lp"))
+        assert _pdf_page_count(ld_pdf) >= 1 and _pdf_page_count(lp_pdf) == 4
+
+        # Concurrent 4-thread PowerPoint COM conversions must all succeed cleanly
+        conc_ok = [False] * 4
+        def _c_ppt(ci: int) -> None:
+            c_out, _ = convert_to_pdf(p_ppt4, os.path.join(td, f"c_conc_{ci}"))
+            conc_ok[ci] = (_pdf_page_count(c_out) == 4)
+        c_threads = [threading.Thread(target=_c_ppt, args=(i,)) for i in range(4)]
+        for ct in c_threads:
+            ct.start()
+        for ct in c_threads:
+            ct.join()
+        assert all(conc_ok), f"Concurrent PPTX COM failed: {conc_ok}"
+        shutdown_converters()
+        print("[PASS] Word & PowerPoint resilience (exact PPTX slide count, <Pages>0 guard, >300-char paths, all-hidden slides, concurrent COM)")
+
         print("\nALL TESTS PASSED SUCCESSFULLY!")
 
 

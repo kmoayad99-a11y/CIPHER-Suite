@@ -35,11 +35,36 @@ import fitz  # PyMuPDF
 import markdown as md_lib
 from PIL import Image, ImageOps, ImageSequence
 
-from .formats import get_extension, get_format_group, is_supported, read_text_safely
+from .formats import get_extension, get_format_group, is_supported, read_text_safely, win_long_path
 
 
 class ConversionError(Exception):
     """Raised when a document cannot be converted for printing."""
+
+
+def _pdf_page_count(pdf_path: str) -> int:
+    """Return valid page count of a PDF (>0), or 0 if missing/corrupt/empty."""
+    io_p = win_long_path(pdf_path)
+    if not os.path.isfile(io_p) or os.path.getsize(io_p) < 100:
+        return 0
+    try:
+        doc = fitz.open(io_p)
+        try:
+            return int(doc.page_count or 0)
+        finally:
+            doc.close()
+    except Exception:
+        return 0
+
+
+def _stage_office_input(src_path: str, stage_dir: str, tag: str) -> str:
+    """Copy raw bytes to a short ASCII temp path to strip NTFS Zone.Identifier (Protected View),
+    avoid Office's 218/259-char MAX_PATH crash, avoid locked-file errors, and avoid #/% URL bugs."""
+    os.makedirs(stage_dir, exist_ok=True)
+    ext = get_extension(src_path) or ".bin"
+    staged = os.path.join(stage_dir, f"in_{tag}{ext}")
+    shutil.copyfile(win_long_path(src_path), staged)
+    return staged
 
 
 def _find_edge_or_chrome() -> str | None:
@@ -235,6 +260,7 @@ class _WarmWordWorker:
         page_from: int | None = None,
         page_to: int | None = None,
         fast_preview: bool = False,
+        password: str = "",
     ) -> bool:
         self._ensure_started()
         done = threading.Event()
@@ -245,6 +271,7 @@ class _WarmWordWorker:
             page_from,
             page_to,
             fast_preview,
+            str(password or ""),
             done,
             box,
         )
@@ -321,20 +348,35 @@ class _WarmWordWorker:
                         pass
                     continue
                 if cmd == "convert":
-                    src, dst, page_from, page_to, fast_preview, done, box = payload
+                    src, dst, page_from, page_to, fast_preview, password, done, box = payload
                     doc = None
-                    tmp_dst = f"{dst}.{threading.get_ident()}.{_seq}.tmp.pdf"
+                    stage_dir = tempfile.mkdtemp(prefix="bp_w_")
+                    tmp_dst = os.path.join(stage_dir, f"out_{_seq}.pdf")
                     try:
+                        staged_src = _stage_office_input(src, stage_dir, str(_seq))
                         app = _ensure_word()
-                        doc = app.Documents.Open(
-                            src,
-                            ConfirmConversions=False,
-                            ReadOnly=True,
-                            AddToRecentFiles=False,
-                            Visible=False,
-                            OpenAndRepair=False,
-                            NoEncodingDialog=True,
-                        )
+                        open_kwargs: dict[str, Any] = {
+                            "ConfirmConversions": False,
+                            "ReadOnly": True,
+                            "AddToRecentFiles": False,
+                            "PasswordDocument": password,
+                            "WritePasswordDocument": "",
+                            "Visible": False,
+                            "OpenAndRepair": False,
+                            "NoEncodingDialog": True,
+                        }
+                        try:
+                            doc = app.Documents.Open(staged_src, **open_kwargs)
+                        except Exception:
+                            # Retry once with OpenAndRepair=True (rescues corrupt/third-party/mobile DOCX/DOC files)
+                            try:
+                                _ = app.Version
+                            except Exception:
+                                _quit_word()
+                                app = _ensure_word()
+                            open_kwargs["OpenAndRepair"] = True
+                            doc = app.Documents.Open(staged_src, **open_kwargs)
+
                         export_kwargs: dict[str, Any] = {
                             "OpenAfterExport": False,
                             "OptimizeFor": 1 if fast_preview else 0,
@@ -353,8 +395,9 @@ class _WarmWordWorker:
                             export_kwargs["Range"] = 0  # wdExportAllDocument
 
                         doc.ExportAsFixedFormat(tmp_dst, 17, **export_kwargs)
-                        if os.path.isfile(tmp_dst) and os.path.getsize(tmp_dst) > 100:
-                            os.replace(tmp_dst, dst)
+                        if _pdf_page_count(tmp_dst) > 0:
+                            os.makedirs(os.path.dirname(dst), exist_ok=True)
+                            shutil.copyfile(tmp_dst, win_long_path(dst))
                             box["ok"] = True
                         else:
                             box["ok"] = False
@@ -372,11 +415,7 @@ class _WarmWordWorker:
                                 doc.Close(SaveChanges=0)
                             except Exception:
                                 pass
-                        if os.path.isfile(tmp_dst):
-                            try:
-                                os.remove(tmp_dst)
-                            except Exception:
-                                pass
+                        shutil.rmtree(stage_dir, ignore_errors=True)
                         done.set()
         finally:
             _quit_word()
@@ -386,7 +425,191 @@ class _WarmWordWorker:
                 pass
 
 
+class _WarmPowerPointWorker:
+    """Dedicated single-threaded STA COM worker for PowerPoint.
+
+    PowerPoint is a single-instance COM server: serializing all conversions on one worker thread prevents
+    concurrent Preview/Print calls from killing POWERPNT.EXE underneath each other, fixes the 0-arg Close()
+    bug, strips Protected View/long paths via staging, and recovers all-hidden slide decks automatically.
+    """
+
+    def __init__(self) -> None:
+        self._q: queue.PriorityQueue = queue.PriorityQueue()
+        self._seq = 0
+        self._seq_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._stop = False
+        atexit.register(self.shutdown)
+
+    def _next_seq(self) -> int:
+        with self._seq_lock:
+            self._seq += 1
+            return self._seq
+
+    def _ensure_started(self) -> None:
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._stop = False
+                self._thread = threading.Thread(target=self._loop, name="WarmPowerPointCOM", daemon=True)
+                self._thread.start()
+
+    def warm_up(self) -> None:
+        self._ensure_started()
+        self._q.put((6, self._next_seq(), "warmup", None))
+
+    def convert(self, src_path: str, out_pdf: str, timeout: float = 75.0, priority: int = 2) -> bool:
+        self._ensure_started()
+        done = threading.Event()
+        box: dict[str, Any] = {"ok": False}
+        self._q.put((priority, self._next_seq(), "convert", (os.path.abspath(src_path), os.path.abspath(out_pdf), done, box)))
+        done.wait(timeout=timeout)
+        return bool(box["ok"])
+
+    def shutdown(self) -> None:
+        self._stop = True
+        try:
+            self._q.put((-10, self._next_seq(), "quit", None))
+        except Exception:
+            pass
+
+    def _loop(self) -> None:
+        try:
+            import pythoncom
+            import win32com.client
+        except Exception:
+            return
+
+        pythoncom.CoInitialize()
+        ppt_app = None
+        had_existing_user_docs = False
+
+        def _ensure_ppt():
+            nonlocal ppt_app, had_existing_user_docs
+            if ppt_app is not None:
+                try:
+                    _ = ppt_app.Version
+                    return ppt_app
+                except Exception:
+                    ppt_app = None
+            ppt_app = win32com.client.DispatchEx("PowerPoint.Application")
+            try:
+                had_existing_user_docs = int(ppt_app.Presentations.Count) > 0
+            except Exception:
+                had_existing_user_docs = False
+            try:
+                ppt_app.DisplayAlerts = 1  # ppAlertsNone
+            except Exception:
+                pass
+            try:
+                ppt_app.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+            except Exception:
+                pass
+            return ppt_app
+
+        def _quit_ppt():
+            nonlocal ppt_app, had_existing_user_docs
+            if ppt_app is not None:
+                try:
+                    if not had_existing_user_docs and int(ppt_app.Presentations.Count) == 0:
+                        ppt_app.Quit()
+                except Exception:
+                    pass
+                ppt_app = None
+                had_existing_user_docs = False
+
+        try:
+            while not self._stop:
+                try:
+                    _prio, _seq, cmd, payload = self._q.get(timeout=300.0)
+                except queue.Empty:
+                    _quit_ppt()
+                    continue
+
+                if cmd == "quit":
+                    break
+                if cmd == "warmup":
+                    try:
+                        _ensure_ppt()
+                    except Exception:
+                        pass
+                    continue
+                if cmd == "convert":
+                    src, dst, done, box = payload
+                    pres = None
+                    stage_dir = tempfile.mkdtemp(prefix="bp_p_")
+                    tmp_dst = os.path.join(stage_dir, f"out_{_seq}.pdf")
+                    try:
+                        staged_src = _stage_office_input(src, stage_dir, str(_seq))
+                        app = _ensure_ppt()
+                        try:
+                            pres = app.Presentations.Open(staged_src, ReadOnly=True, Untitled=False, WithWindow=False)
+                        except Exception:
+                            try:
+                                _ = app.Version
+                            except Exception:
+                                _quit_ppt()
+                                app = _ensure_ppt()
+                            try:
+                                pv = app.ProtectedViewWindows.Open(staged_src)
+                                pres = pv.Edit()
+                            except Exception:
+                                pres = app.Presentations.Open(staged_src, ReadOnly=True, Untitled=False, WithWindow=True)
+
+                        saved_ok = False
+                        try:
+                            pres.SaveAs(tmp_dst, 32)  # ppSaveAsPDF
+                            saved_ok = _pdf_page_count(tmp_dst) > 0
+                        except Exception:
+                            saved_ok = False
+
+                        # If SaveAs failed or produced 0 pages (e.g. ALL slides marked hidden), unhide in staged copy & retry
+                        if not saved_ok:
+                            try:
+                                if int(pres.Slides.Count) > 0:
+                                    for sl_com in pres.Slides:
+                                        try:
+                                            sl_com.SlideShowTransition.Hidden = 0
+                                        except Exception:
+                                            pass
+                                    if os.path.isfile(tmp_dst):
+                                        os.remove(tmp_dst)
+                                    pres.SaveAs(tmp_dst, 32)
+                                    saved_ok = _pdf_page_count(tmp_dst) > 0
+                            except Exception:
+                                saved_ok = False
+
+                        if saved_ok:
+                            os.makedirs(os.path.dirname(dst), exist_ok=True)
+                            shutil.copyfile(tmp_dst, win_long_path(dst))
+                            box["ok"] = True
+                        else:
+                            box["ok"] = False
+                    except Exception:
+                        try:
+                            if ppt_app is not None:
+                                _ = ppt_app.Version
+                        except Exception:
+                            _quit_ppt()
+                        box["ok"] = False
+                    finally:
+                        if pres is not None:
+                            try:
+                                pres.Close()
+                            except Exception:
+                                pass
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+                        done.set()
+        finally:
+            _quit_ppt()
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+
 _WARM_WORD = _WarmWordWorker()
+_WARM_PPT = _WarmPowerPointWorker()
 
 
 def prewarm_word_engine() -> None:
@@ -394,12 +617,20 @@ def prewarm_word_engine() -> None:
     _WARM_WORD.warm_up()
 
 
+def prewarm_powerpoint_engine() -> None:
+    """Kick off background warm-up of hidden PowerPoint COM worker."""
+    _WARM_PPT.warm_up()
+
+
 def shutdown_converters() -> None:
-    """Cleanly close background Word COM instance when BatchPrint exits."""
+    """Cleanly close background Word & PowerPoint COM instances when BatchPrint exits."""
     _WARM_WORD.shutdown()
+    _WARM_PPT.shutdown()
 
 
-def convert_word_page_fast(path: str, out_pdf: str, page_num_1based: int = 1, priority: int = 0) -> bool:
+def convert_word_page_fast(
+    path: str, out_pdf: str, page_num_1based: int = 1, priority: int = 0, password: str = ""
+) -> bool:
     """Export ONLY a single Word page to PDF at highest priority for instant preview of large docs."""
     return _WARM_WORD.convert(
         path,
@@ -409,6 +640,7 @@ def convert_word_page_fast(path: str, out_pdf: str, page_num_1based: int = 1, pr
         page_from=page_num_1based,
         page_to=page_num_1based,
         fast_preview=True,
+        password=password,
     )
 
 
@@ -418,10 +650,13 @@ def _convert_office_com(
     group: str,
     skip_hidden_sheets: bool = True,
     priority: int = 2,
+    password: str = "",
 ) -> bool:
     """Convert Word/Excel/PowerPoint via local Microsoft Office COM if available."""
     if group == "word":
-        return _WARM_WORD.convert(path, out_pdf, priority=priority)
+        return _WARM_WORD.convert(path, out_pdf, priority=priority, password=password)
+    if group == "powerpoint":
+        return _WARM_PPT.convert(path, out_pdf, priority=priority)
 
     try:
         import pythoncom
@@ -432,30 +667,33 @@ def _convert_office_com(
     pythoncom.CoInitialize()
     app = None
     doc = None
+    stage_dir = tempfile.mkdtemp(prefix="bp_x_")
     try:
-        abs_in = os.path.abspath(path)
-        abs_out = os.path.abspath(out_pdf)
+        staged_in = _stage_office_input(path, stage_dir, "xl")
+        tmp_out = os.path.join(stage_dir, "out.pdf")
 
         if group == "excel":
             app = win32com.client.DispatchEx("Excel.Application")
             app.Visible = False
             app.DisplayAlerts = False
-            doc = app.Workbooks.Open(abs_in, ReadOnly=True, UpdateLinks=0)
+            try:
+                app.AutomationSecurity = 3
+            except Exception:
+                pass
+            doc = app.Workbooks.Open(staged_in, ReadOnly=True, UpdateLinks=0, Password=password or "")
             if skip_hidden_sheets:
                 visible_names = [ws.Name for ws in doc.Worksheets if ws.Visible == -1]
                 if not visible_names:
                     return False
                 doc.Worksheets(visible_names).Select()
-                app.ActiveSheet.ExportAsFixedFormat(0, abs_out)
+                app.ActiveSheet.ExportAsFixedFormat(0, tmp_out)
             else:
-                doc.ExportAsFixedFormat(0, abs_out)
-            return os.path.isfile(abs_out) and os.path.getsize(abs_out) > 100
-
-        if group == "powerpoint":
-            app = win32com.client.DispatchEx("PowerPoint.Application")
-            doc = app.Presentations.Open(abs_in, ReadOnly=True, Untitled=False, WithWindow=False)
-            doc.SaveAs(abs_out, 32)
-            return os.path.isfile(abs_out) and os.path.getsize(abs_out) > 100
+                doc.ExportAsFixedFormat(0, tmp_out)
+            if _pdf_page_count(tmp_out) > 0:
+                os.makedirs(os.path.dirname(os.path.abspath(out_pdf)), exist_ok=True)
+                shutil.copyfile(tmp_out, win_long_path(os.path.abspath(out_pdf)))
+                return True
+            return False
     except Exception:
         return False
     finally:
@@ -469,6 +707,7 @@ def _convert_office_com(
                 app.Quit()
         except Exception:
             pass
+        shutil.rmtree(stage_dir, ignore_errors=True)
         try:
             pythoncom.CoUninitialize()
         except Exception:
@@ -896,9 +1135,10 @@ def convert_to_pdf(
     Returns (pdf_path, extra_child_files) where extra_child_files may contain
     extracted email attachments.
     """
-    if not os.path.isfile(path):
+    io_path = win_long_path(path)
+    if not os.path.isfile(io_path):
         raise ConversionError("File not found")
-    if os.path.getsize(path) == 0:
+    if os.path.getsize(io_path) == 0:
         raise ConversionError("File is empty (0 bytes)")
 
     os.makedirs(temp_dir, exist_ok=True)
@@ -908,7 +1148,7 @@ def convert_to_pdf(
 
     if group == "pdf":
         # Verify openable & unlocked
-        doc = fitz.open(path)
+        doc = fitz.open(io_path)
         try:
             if doc.is_encrypted:
                 ok = False
@@ -922,12 +1162,12 @@ def convert_to_pdf(
                 return out_pdf, []
             if doc.page_count == 0:
                 raise ConversionError("PDF contains 0 pages")
-            return path, []
+            return io_path, []
         finally:
             doc.close()
 
     if group == "xps":
-        doc = fitz.open(path)
+        doc = fitz.open(io_path)
         try:
             pdf_bytes = doc.convert_to_pdf()
             with open(out_pdf, "wb") as fh:
@@ -937,17 +1177,17 @@ def convert_to_pdf(
             doc.close()
 
     if group == "image":
-        return _convert_image_to_pdf(path, out_pdf), []
+        return _convert_image_to_pdf(io_path, out_pdf), []
 
     if group in ("word", "excel", "powerpoint"):
-        if _convert_office_com(path, out_pdf, group, skip_hidden_sheets=skip_hidden_sheets, priority=priority):
+        if _convert_office_com(path, out_pdf, group, skip_hidden_sheets=skip_hidden_sheets, priority=priority, password=password):
             return out_pdf, []
-        if _convert_libreoffice(path, out_pdf, temp_dir):
+        if _convert_libreoffice(path, out_pdf, temp_dir) and _pdf_page_count(out_pdf) > 0:
             return out_pdf, []
         if ext == ".docx":
-            return _convert_docx_builtin(path, out_pdf, temp_dir), []
+            return _convert_docx_builtin(io_path, out_pdf, temp_dir), []
         if ext in (".xlsx", ".xlsm"):
-            return _convert_xlsx_builtin(path, out_pdf, temp_dir, skip_hidden_sheets=skip_hidden_sheets), []
+            return _convert_xlsx_builtin(io_path, out_pdf, temp_dir, skip_hidden_sheets=skip_hidden_sheets), []
         raise ConversionError(f"Microsoft Office or LibreOffice is required to print {ext.upper()} files")
 
     if group == "text":

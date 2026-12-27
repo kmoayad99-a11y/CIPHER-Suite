@@ -7,6 +7,7 @@ import csv
 import io
 import math
 import os
+import re
 import zipfile
 from datetime import datetime
 from typing import Any
@@ -21,6 +22,7 @@ from .formats import (
     get_type_label,
     is_supported,
     read_text_safely,
+    win_long_path,
 )
 
 
@@ -55,14 +57,15 @@ def _is_pil_image_color(img: Image.Image) -> bool:
 
 
 def quick_stat_file(path: str) -> dict[str, Any]:
-    """Sub-millisecond metadata + instant PDF page count so dropped files appear immediately."""
+    """Sub-millisecond metadata + instant PDF/DOCX/PPTX page count so dropped files appear immediately."""
     norm_path = os.path.abspath(path)
+    io_path = win_long_path(norm_path)
     name = os.path.basename(norm_path)
     ext = get_extension(norm_path)
     group = get_format_group(norm_path)
     type_label = get_type_label(norm_path)
 
-    if not os.path.isfile(norm_path):
+    if not os.path.isfile(io_path):
         return {
             "path": norm_path, "name": name, "ext": ext, "group": group, "type": type_label,
             "size_bytes": 0, "size_str": "0 B", "modified_ts": 0, "modified_str": "-",
@@ -70,7 +73,7 @@ def quick_stat_file(path: str) -> dict[str, Any]:
             "error": "File not found",
         }
 
-    st = os.stat(norm_path)
+    st = os.stat(io_path)
     size_bytes = st.st_size
     mtime_ts = st.st_mtime
     mtime_str = datetime.fromtimestamp(mtime_ts).strftime("%m/%d/%y, %I:%M %p")
@@ -82,23 +85,33 @@ def quick_stat_file(path: str) -> dict[str, Any]:
     elif group == "pdf":
         # Opening PDF header & reading page_count takes < 1ms
         try:
-            doc = fitz.open(norm_path)
+            doc = fitz.open(io_path)
             if not doc.is_encrypted:
                 pages = doc.page_count
             doc.close()
         except Exception:
             pass
-    elif ext == ".docx":
+    elif ext in (".docx", ".docm", ".dotx"):
         # Sub-millisecond page count from docProps/app.xml so multi-page Word docs immediately use fast Stage-1 preview!
         try:
-            with zipfile.ZipFile(norm_path, "r") as zf:
+            with zipfile.ZipFile(io_path, "r") as zf:
                 if "docProps/app.xml" in zf.namelist():
                     import xml.etree.ElementTree as ET
                     root = ET.fromstring(zf.read("docProps/app.xml"))
                     for elem in root.iter():
                         if elem.tag.endswith("Pages") and elem.text and elem.text.strip().isdigit():
-                            pages = max(1, int(elem.text.strip()))
+                            val = int(elem.text.strip())
+                            if val > 0:
+                                pages = val
                             break
+        except Exception:
+            pass
+    elif ext in (".pptx", ".ppsx", ".pptm", ".potx", ".ppsm"):
+        try:
+            with zipfile.ZipFile(io_path, "r") as zf:
+                slide_n = sum(1 for n in zf.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n))
+                if slide_n > 0:
+                    pages = slide_n
         except Exception:
             pass
 
@@ -236,8 +249,9 @@ def _analyze_image(path: str) -> dict[str, Any]:
 
 def _analyze_docx(path: str) -> dict[str, Any]:
     """Sub-millisecond DOCX page count from docProps/app.xml (with python-docx fallback)."""
+    io_path = win_long_path(path)
     try:
-        with zipfile.ZipFile(path, "r") as zf:
+        with zipfile.ZipFile(io_path, "r") as zf:
             names = set(zf.namelist())
             has_media = any(n.startswith("word/media/") for n in names)
             if "docProps/app.xml" in names:
@@ -247,20 +261,22 @@ def _analyze_docx(path: str) -> dict[str, Any]:
                 root = ET.fromstring(raw_xml)
                 for elem in root.iter():
                     if elem.tag.endswith("Pages") and elem.text and elem.text.strip().isdigit():
-                        pg = max(1, int(elem.text.strip()))
-                        return {
-                            "pages": pg,
-                            "color_pages": 1 if has_media else 0,
-                            "bw_pages": max(0, pg - (1 if has_media else 0)),
-                            "estimated": False,
-                            "error": None,
-                        }
+                        val = int(elem.text.strip())
+                        if val > 0:
+                            return {
+                                "pages": val,
+                                "color_pages": 1 if has_media else 0,
+                                "bw_pages": max(0, val - (1 if has_media else 0)),
+                                "estimated": False,
+                                "error": None,
+                            }
+                        break
     except Exception:
         pass
     try:
         import docx
 
-        document = docx.Document(path)
+        document = docx.Document(io_path)
         chars = sum(len(p.text) for p in document.paragraphs)
         tables = len(document.tables)
         est_pages = max(1, math.ceil((chars / 2600.0) + (tables * 0.35)))
@@ -274,6 +290,34 @@ def _analyze_docx(path: str) -> dict[str, Any]:
         }
     except Exception:
         return {"pages": 1, "color_pages": 0, "bw_pages": 1, "estimated": True, "error": None}
+
+
+def _analyze_pptx(path: str) -> dict[str, Any]:
+    """Sub-millisecond PPTX/PPSX/PPTM slide count directly from ppt/slides/slide*.xml."""
+    io_path = win_long_path(path)
+    try:
+        with zipfile.ZipFile(io_path, "r") as zf:
+            names = zf.namelist()
+            slide_n = sum(1 for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n))
+            has_media = any(n.startswith("ppt/media/") for n in names)
+            if slide_n == 0 and "docProps/app.xml" in names:
+                import xml.etree.ElementTree as ET
+                root = ET.fromstring(zf.read("docProps/app.xml"))
+                for elem in root.iter():
+                    if elem.tag.endswith("Slides") and elem.text and elem.text.strip().isdigit():
+                        slide_n = int(elem.text.strip())
+                        break
+            if slide_n > 0:
+                return {
+                    "pages": slide_n,
+                    "color_pages": slide_n if has_media else 0,
+                    "bw_pages": 0 if has_media else slide_n,
+                    "estimated": False,
+                    "error": None,
+                }
+    except Exception:
+        pass
+    return {"pages": 1, "color_pages": 0, "bw_pages": 1, "estimated": True, "error": None}
 
 
 def _analyze_xlsx(path: str, skip_hidden: bool = True) -> dict[str, Any]:
@@ -365,13 +409,15 @@ def analyze_file(path: str, password: str = "", skip_hidden_sheets: bool = True)
     type_label = base["type"]
 
     if group in ("pdf", "xps"):
-        res = _analyze_fitz_doc(norm_path, password=password)
+        res = _analyze_fitz_doc(win_long_path(norm_path), password=password)
     elif group == "image":
-        res = _analyze_image(norm_path)
-    elif ext == ".docx":
+        res = _analyze_image(win_long_path(norm_path))
+    elif ext in (".docx", ".docm", ".dotx"):
         res = _analyze_docx(norm_path)
+    elif ext in (".pptx", ".ppsx", ".pptm", ".potx", ".ppsm"):
+        res = _analyze_pptx(norm_path)
     elif ext in (".xlsx", ".xlsm"):
-        res = _analyze_xlsx(norm_path, skip_hidden=skip_hidden_sheets)
+        res = _analyze_xlsx(win_long_path(norm_path), skip_hidden=skip_hidden_sheets)
     elif group in ("word", "excel", "powerpoint"):
         res = {"pages": 1, "color_pages": 0, "bw_pages": 1, "estimated": True, "error": None}
     elif group == "text":

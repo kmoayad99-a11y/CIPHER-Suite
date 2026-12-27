@@ -31,13 +31,15 @@ import webview
 from engine.analyzer import analyze_file, quick_stat_file
 from engine.converter import (
     ConversionError,
+    _pdf_page_count,
     convert_to_pdf,
     convert_word_page_fast,
     expand_zip_archive,
+    prewarm_powerpoint_engine,
     prewarm_word_engine,
     shutdown_converters,
 )
-from engine.formats import build_file_dialog_filters, get_format_group, is_supported
+from engine.formats import build_file_dialog_filters, get_format_group, is_office_lock_file, is_supported, win_long_path
 from engine.printer import (
     _parse_devmode_to_app_settings,
     clear_synced_devmode,
@@ -598,7 +600,7 @@ class BatchPrintAPI:
         collected: list[str] = []
 
         def _ingest_file(fp: str) -> None:
-            if not is_supported(fp):
+            if is_office_lock_file(fp) or not is_supported(fp):
                 return
             if fp.lower().endswith(".zip"):
                 if extract_zip:
@@ -610,18 +612,22 @@ class BatchPrintAPI:
             if not p:
                 continue
             abs_p = os.path.abspath(p)
-            if os.path.isfile(abs_p):
+            io_p = win_long_path(abs_p)
+            if os.path.isfile(io_p):
                 _ingest_file(abs_p)
-            elif os.path.isdir(abs_p):
+            elif os.path.isdir(io_p):
                 if include_sub:
-                    for root, _dirs, files in os.walk(abs_p):
+                    for root, _dirs, files in os.walk(io_p):
                         files.sort(key=str.lower)
                         for f in files:
-                            _ingest_file(os.path.join(root, f))
+                            full = os.path.join(root, f)
+                            if full.startswith("\\\\?\\") and not full.startswith("\\\\?\\UNC\\"):
+                                full = full[4:]
+                            _ingest_file(full)
                 else:
-                    for f in sorted(os.listdir(abs_p), key=str.lower):
+                    for f in sorted(os.listdir(io_p), key=str.lower):
                         fp = os.path.join(abs_p, f)
-                        if os.path.isfile(fp):
+                        if os.path.isfile(win_long_path(fp)):
                             _ingest_file(fp)
         return collected
 
@@ -659,7 +665,7 @@ class BatchPrintAPI:
                     qs = quick_stat_file(fp)
                 else:
                     norm_path = os.path.abspath(fp)
-                    st = os.stat(norm_path)
+                    st = os.stat(win_long_path(norm_path))
                     from engine.formats import format_file_size, get_extension, get_type_label
                     qs = {
                         "path": norm_path,
@@ -731,6 +737,20 @@ class BatchPrintAPI:
                 t_pre = threading.Timer(0.50, _kick_word_preconvert)
                 t_pre.daemon = True
                 t_pre.start()
+            # Also quietly pre-convert dropped PowerPoint files so legacy .ppt gets exact slide counts & instant preview/print
+            ppt_items = [it for it in added_items if it.get("group") == "powerpoint" and not it.get("error")]
+            if ppt_items:
+                prewarm_powerpoint_engine()
+                ppt_targets = [(pi["id"], pi["path"]) for pi in ppt_items[:20]]
+
+                def _kick_ppt_preconvert():
+                    for pid, ppath in ppt_targets:
+                        self._schedule_word_preconvert(pid, ppath, priority=14, wait_idle=True)
+
+                t_ppt = threading.Timer(0.65, _kick_ppt_preconvert)
+                t_ppt.daemon = True
+                t_ppt.start()
+
             snap = self._get_queue_snapshot()
             totals = self._compute_totals()
             self._emit("queue_updated", {"queue": snap, "totals": totals})
@@ -740,7 +760,7 @@ class BatchPrintAPI:
     def _cache_key(self, path: str, global_cfg: dict[str, Any]) -> str:
         abs_p = os.path.abspath(path)
         try:
-            st = os.stat(abs_p)
+            st = os.stat(win_long_path(abs_p))
             sig = f"{abs_p.lower()}|{st.st_mtime_ns}|{st.st_size}"
         except OSError:
             sig = abs_p.lower()
@@ -749,15 +769,22 @@ class BatchPrintAPI:
         ).hexdigest()
 
     def _get_cached_pdf_if_ready(self, path: str, global_cfg: dict[str, Any]) -> str | None:
-        """Zero-latency check of in-memory + persistent disk PDF cache."""
+        """Zero-latency check of in-memory + persistent disk PDF cache (rejects corrupt/0-page PDFs)."""
         src_key = self._cache_key(path, global_cfg)
         cached = self._preview_cache.get(src_key)
-        if cached and os.path.isfile(cached):
+        if cached and _pdf_page_count(cached) > 0:
             return cached
+        if cached:
+            self._preview_cache.pop(src_key, None)
         disk_pdf = os.path.join(PDF_DISK_CACHE_DIR, f"{src_key}.pdf")
-        if os.path.isfile(disk_pdf) and os.path.getsize(disk_pdf) > 100:
-            self._preview_cache[src_key] = disk_pdf
-            return disk_pdf
+        if os.path.isfile(disk_pdf):
+            if _pdf_page_count(disk_pdf) > 0:
+                self._preview_cache[src_key] = disk_pdf
+                return disk_pdf
+            try:
+                os.remove(disk_pdf)
+            except OSError:
+                pass
         return None
 
     def _prune_disk_cache(self, max_files: int = 150) -> None:
@@ -830,8 +857,8 @@ class BatchPrintAPI:
                     priority=priority,
                 )
 
-            # Persist Word/Office conversions to disk cache so reopening/re-dropping is instant (<5ms)!
-            if grp in ("word", "excel", "powerpoint") and os.path.isfile(pdf_out):
+            # Persist Word/Office conversions to disk cache only when PDF actually has pages
+            if grp in ("word", "excel", "powerpoint") and _pdf_page_count(pdf_out) > 0:
                 try:
                     os.makedirs(PDF_DISK_CACHE_DIR, exist_ok=True)
                     disk_pdf = os.path.join(PDF_DISK_CACHE_DIR, f"{src_key}.pdf")
@@ -887,7 +914,10 @@ class BatchPrintAPI:
             conv_dir = os.path.join(self._preview_dir, "pg_" + src_key[:10])
             os.makedirs(conv_dir, exist_ok=True)
             out_pdf = os.path.join(conv_dir, f"page_{page_index + 1}.pdf")
-            if convert_word_page_fast(path, out_pdf, page_num_1based=page_index + 1, priority=priority):
+            if convert_word_page_fast(
+                path, out_pdf, page_num_1based=page_index + 1, priority=priority,
+                password=str(global_cfg.get("pdf_password", "") or ""),
+            ):
                 self._preview_page_cache[pg_key] = out_pdf
                 return out_pdf
             return None
@@ -929,8 +959,10 @@ class BatchPrintAPI:
                             break
                         time.sleep(min(0.4, 1.8 - since))
                 pdf_out = self._get_or_convert_cached_pdf(path, cfg, priority=priority)
-                # Update exact page & color count now that we have the real rendered PDF!
+                # Update exact page & color count now that we have the real rendered PDF (never overwrite with 0/None!)
                 res = analyze_file(pdf_out)
+                if not res.get("pages") or int(res["pages"]) <= 0:
+                    return
                 with self._lock:
                     target = next((x for x in self._queue if x["id"] == item_id), None)
                     if target is None:
@@ -941,6 +973,7 @@ class BatchPrintAPI:
                         "bw_pages": res["bw_pages"],
                         "estimated": False,
                         "analyzing": False,
+                        "error": None,
                     })
                     snap = dict(target)
                 self._queue_analysis_emit(snap)
@@ -1367,7 +1400,8 @@ class BatchPrintAPI:
             # (Note: many .docx files from templates/Google Docs have stale <Pages>1</Pages> in docProps/app.xml,
             #  so file size check guarantees large docs ALWAYS get the fast single-page preview!)
             try:
-                file_size = os.path.getsize(path) if os.path.isfile(path) else 0
+                io_p = win_long_path(path)
+                file_size = os.path.getsize(io_p) if os.path.isfile(io_p) else 0
             except OSError:
                 file_size = 0
             can_fast_page = (
@@ -1515,6 +1549,20 @@ class BatchPrintAPI:
                 self._queue = [it for it in self._queue if it["id"] not in remove_set]
                 insert_idx = min(insert_idx, len(self._queue))
             self._queue.insert(insert_idx, new_item)
+            # Also quietly pre-convert dropped PowerPoint files so legacy .ppt gets exact slide counts & instant preview/print
+            ppt_items = [it for it in added_items if it.get("group") == "powerpoint" and not it.get("error")]
+            if ppt_items:
+                prewarm_powerpoint_engine()
+                ppt_targets = [(pi["id"], pi["path"]) for pi in ppt_items[:20]]
+
+                def _kick_ppt_preconvert():
+                    for pid, ppath in ppt_targets:
+                        self._schedule_word_preconvert(pid, ppath, priority=14, wait_idle=True)
+
+                t_ppt = threading.Timer(0.65, _kick_ppt_preconvert)
+                t_ppt.daemon = True
+                t_ppt.start()
+
             snap = self._get_queue_snapshot()
             totals = self._compute_totals()
         self._emit("queue_updated", {"queue": snap, "totals": totals})
@@ -1802,6 +1850,20 @@ class BatchPrintAPI:
                     if saved:
                         it["checked"] = bool(saved.get("checked", True))
                         it["overrides"] = dict(saved.get("overrides", {}))
+            # Also quietly pre-convert dropped PowerPoint files so legacy .ppt gets exact slide counts & instant preview/print
+            ppt_items = [it for it in added_items if it.get("group") == "powerpoint" and not it.get("error")]
+            if ppt_items:
+                prewarm_powerpoint_engine()
+                ppt_targets = [(pi["id"], pi["path"]) for pi in ppt_items[:20]]
+
+                def _kick_ppt_preconvert():
+                    for pid, ppath in ppt_targets:
+                        self._schedule_word_preconvert(pid, ppath, priority=14, wait_idle=True)
+
+                t_ppt = threading.Timer(0.65, _kick_ppt_preconvert)
+                t_ppt.daemon = True
+                t_ppt.start()
+
             snap = self._get_queue_snapshot()
             totals = self._compute_totals()
             self._emit("queue_updated", {"queue": snap, "totals": totals})
