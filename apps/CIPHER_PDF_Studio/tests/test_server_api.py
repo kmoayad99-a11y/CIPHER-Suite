@@ -943,6 +943,178 @@ class TestServerApi(unittest.TestCase):
                 finally:
                     pythoncom.CoUninitialize()
 
+    def test_17_double_click_hardening_and_print_settings_cross_tab_sync(self):
+        import time
+        import app as studio_app
+        from engine import printer, win_assoc
+
+        # 1. CLI path normalization: apostrophe filename & UNC file:// URI
+        self.assertEqual(studio_app._normalize_cli_candidate(r"C:\tmp\'.pdf"), r"C:\tmp\'.pdf")
+        self.assertEqual(studio_app._normalize_cli_candidate('"C:\\tmp\\doc.pdf"'), r"C:\tmp\doc.pdf")
+        self.assertEqual(
+            studio_app._normalize_cli_candidate("file://fileserver/print%20jobs/order.pdf"),
+            r"\\fileserver\print jobs\order.pdf",
+        )
+
+        # 2. Zombie windowless server (e.g. closed <5s ago, no visible HWND) must NOT swallow a double-clicked PDF
+        with tempfile.TemporaryDirectory() as td:
+            pdf_p = os.path.join(td, "order 1.pdf")
+            with open(pdf_p, "wb") as fh:
+                fh.write(make_sample_pdf([(21 * PT_PER_CM, 29.7 * PT_PER_CM)], labels=["P1"]))
+            inst_path = os.path.join(td, "instance.json")
+            stop_ev = threading.Event()
+            srv = create_server("127.0.0.1", 0, on_shutdown=stop_ev.set)
+            srv.started_at = time.time() - 60.0
+            srv.has_client_ping = True
+            srv.last_heartbeat = time.time() - 1.0
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                with open(inst_path, "w", encoding="utf-8") as fh:
+                    json.dump({"port": port, "pid": os.getpid()}, fh)
+                with (
+                    mock.patch.object(studio_app, "INSTANCE_FILE", inst_path),
+                    mock.patch.object(studio_app, "_has_visible_app_window", return_value=False),
+                ):
+                    fwd_ok = studio_app._try_forward_to_running_instance([pdf_p])
+                self.assertFalse(fwd_ok, "Windowless closing instance must not swallow double-clicked PDF")
+                self.assertFalse(os.path.exists(inst_path))
+                self.assertTrue(stop_ev.wait(2.0))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Startup mutex acquires and releases cleanly
+            mtx = studio_app._acquire_startup_mutex(2000)
+            self.assertIsNotNone(mtx)
+            studio_app._release_startup_mutex(mtx)
+
+            # 3. ensure_pdf_open_command repairs UserChoice=Applications\pythonw.exe lacking app.py & dead legacy .exe
+            fake_reg = {
+                (r"Software\Classes\PrintShopPDFStudio.PDF\shell\open\command", ""): '"C:\\old\\pythonw.exe" "%1"',
+                (r"Software\PrintShopPDFStudio\Capabilities\FileAssociations", ".pdf"): "PrintShopPDFStudio.PDF",
+                (r"Software\Classes\Applications\pythonw.exe\shell\open\command", ""): '"C:\\Users\\X\\pythonw.exe" "%1"',
+                (r"Software\Classes\Applications\CIPHER PDF Studio.exe\shell\open\command", ""): '"C:\\Deleted\\CIPHER PDF Studio.exe" "%1"',
+            }
+            writes = {}
+
+            def _fake_read(_root, subkey, name=""):
+                return fake_reg.get((subkey, name), "")
+
+            def _fake_set(_root, subkey, name, _rtype, value):
+                fake_reg[(subkey, name)] = value
+                writes[(subkey, name)] = value
+
+            with (
+                mock.patch.object(win_assoc, "resolve_app_exe_path", return_value=None),
+                mock.patch.object(win_assoc, "_read_reg_str", side_effect=_fake_read),
+                mock.patch.object(win_assoc, "_reg_set", side_effect=_fake_set),
+                mock.patch.object(win_assoc, "_reg_delete_value_if_exists", return_value=None),
+                mock.patch.object(win_assoc, "_get_pdf_user_choice_prog_ids", return_value=[r"Applications\pythonw.exe"]),
+                mock.patch.object(win_assoc, "_notify_shell_assoc_changed", return_value=None),
+            ):
+                rep = win_assoc.ensure_pdf_open_command()
+            self.assertTrue(rep["ok"])
+            self.assertTrue(rep["changed"])
+            want = rep["command"]
+            self.assertIn("app.py", want)
+            self.assertTrue(want.endswith('"%1"'))
+            self.assertEqual(writes[(r"Software\Classes\PrintShopPDFStudio.PDF\shell\open\command", "")], want)
+            self.assertEqual(writes[(r"Software\Classes\Applications\pythonw.exe\shell\open\command", "")], want)
+            self.assertEqual(writes[(r"Software\Classes\Applications\CIPHER PDF Studio.exe\shell\open\command", "")], want)
+
+        # 4. Printer settings edited on File 1 immediately sync to File 2 (and stay until ALL tabs close)
+        # Clear any leftover tabs from earlier test cases on this shared test server
+        _, existing_docs = self.req_json("GET", "/api/docs")
+        for ed in existing_docs.get("docs") or []:
+            self.req_json("DELETE", f"/api/docs/{ed['doc_id']}")
+        printer.reset_session_print_settings()
+        try:
+            pdf1 = make_sample_pdf([(21 * PT_PER_CM, 29.7 * PT_PER_CM)] * 2, labels=["A1", "A2"])
+            pdf2 = make_sample_pdf([(21 * PT_PER_CM, 29.7 * PT_PER_CM)] * 3, labels=["B1", "B2", "B3"])
+            _, u1 = self.req_json("POST", "/api/docs/upload", raw_bytes=pdf1, headers={"X-Filename": "sync_file_1.pdf"})
+            _, u2 = self.req_json("POST", "/api/docs/upload", raw_bytes=pdf2, headers={"X-Filename": "sync_file_2.pdf"})
+            d1 = u1["doc"]["doc_id"]
+            d2 = u2["doc"]["doc_id"]
+            _, p_init = self.req_json("GET", "/api/printers")
+            printers = p_init.get("printers") or []
+            if not printers:
+                return
+            def_p = p_init.get("default_printer") or printers[0]["name"]
+            alt_p = next((p["name"] for p in printers if p["name"] != def_p and "onenote" not in p["name"].lower()), def_p)
+
+            # Edit printer, grayscale, duplex, paper & layout on File 1 (without clicking Print yet)
+            _, sync1 = self.req_json("POST", "/api/printers/sync", {
+                "printer": alt_p,
+                "grayscale": True,
+                "duplex": "long_edge",
+                "paper_id": 0,
+                "paper_w_mm": 330.0,
+                "paper_h_mm": 487.0,
+                "handling_mode": "booklet",
+                "booklet_binding": "ltr",
+                "changed_fields": ["grayscale", "duplex", "paper"],
+            })
+            self.assertTrue(sync1["ok"])
+            self.assertEqual(sync1["last_printer"], alt_p)
+            self.assertTrue(sync1["last_print_cfg"]["grayscale"])
+            self.assertEqual(sync1["last_print_cfg"]["duplex"], "long_edge")
+            self.assertEqual(sync1["last_print_cfg"]["handling_mode"], "booklet")
+            self.assertAlmostEqual(sync1["last_print_cfg"]["paper_w_mm"], 330.0, delta=1.5)
+
+            # Open Print on File 2 -> GET /api/printers immediately returns File 1's live synced settings
+            _, p_tab2 = self.req_json("GET", "/api/printers")
+            self.assertEqual(p_tab2["last_printer"], alt_p)
+            self.assertTrue(p_tab2["last_print_cfg"]["grayscale"])
+            self.assertEqual(p_tab2["last_print_cfg"]["duplex"], "long_edge")
+            self.assertEqual(p_tab2["last_print_cfg"]["handling_mode"], "booklet")
+            self.assertAlmostEqual(p_tab2["last_print_cfg"]["paper_w_mm"], 330.0, delta=1.5)
+            self.assertTrue(p_tab2["cached_settings"][alt_p]["grayscale"])
+            self.assertEqual(p_tab2["cached_settings"][alt_p]["duplex"], "long_edge")
+
+            # Layout-only sync (ui_only=True) updates layout while keeping driver settings intact
+            _, sync_ui = self.req_json("POST", "/api/printers/sync", {
+                "printer": alt_p,
+                "handling_mode": "multiple",
+                "pages_per_sheet": 4,
+                "ui_only": True,
+            })
+            self.assertTrue(sync_ui["ok"])
+            self.assertEqual(sync_ui["last_print_cfg"]["handling_mode"], "multiple")
+            self.assertEqual(sync_ui["last_print_cfg"]["pages_per_sheet"], 4)
+            self.assertTrue(sync_ui["last_print_cfg"]["grayscale"])
+            self.assertEqual(sync_ui["last_print_cfg"]["duplex"], "long_edge")
+
+            # Switching printer via driver properties (_persist_printer_state ui_cfg=None) MUST update last_print_cfg
+            printer._persist_printer_state(
+                def_p,
+                None,
+                {"grayscale": False, "duplex": "short_edge", "paper_size_id": 8, "paper_w_mm": 297.0, "paper_h_mm": 420.0, "form_name": "A3"},
+                app_overrides={},
+                ui_cfg=None,
+                set_as_last=True,
+            )
+            _, p_after_switch = self.req_json("GET", "/api/printers")
+            self.assertEqual(p_after_switch["last_printer"], def_p)
+            self.assertEqual(p_after_switch["last_print_cfg"]["printer"], def_p)
+            self.assertTrue(p_after_switch["last_print_cfg"]["from_driver_properties"])
+            self.assertEqual(p_after_switch["last_print_cfg"]["duplex"], "short_edge")
+            self.assertAlmostEqual(p_after_switch["last_print_cfg"]["paper_w_mm"], 297.0, delta=0.5)
+
+            # Closing only File 1 keeps synced settings for File 2; closing File 2 resets cleanly
+            _, del1 = self.req_json("DELETE", f"/api/docs/{d1}")
+            self.assertFalse(del1["printer_reset"])
+            _, p_mid = self.req_json("GET", "/api/printers")
+            self.assertEqual(p_mid["last_printer"], def_p)
+
+            _, del2 = self.req_json("DELETE", f"/api/docs/{d2}")
+            self.assertTrue(del2["printer_reset"])
+            _, p_end = self.req_json("GET", "/api/printers")
+            self.assertEqual(p_end["last_printer"], "")
+            self.assertEqual(p_end["last_print_cfg"], {})
+        finally:
+            printer.reset_session_print_settings()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

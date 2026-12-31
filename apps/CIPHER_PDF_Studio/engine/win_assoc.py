@@ -17,6 +17,8 @@ APP_USER_MODEL_ID = "CIPHER.PDFStudio"
 APP_DESC = "قارئ ومونتاج PDF للمطابع — PrintShop PDF Studio"
 CAP_SUBKEY = r"Software\PrintShopPDFStudio\Capabilities"
 USER_CHOICE_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\UserChoice"
+USER_CHOICE_LATEST_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\UserChoiceLatest\ProgId"
+LEGACY_APP_EXE_NAMES = ("CIPHER PDF Studio.exe", "PrintShop PDF Studio.exe")
 
 THUMB_CLSID = "{7F9B3A12-5C4E-4D89-B2E1-C1F3E7A90D42}"
 THUMB_SHELLEX_GUID = "{e357fccd-a995-4576-b01f-234630154e96}"
@@ -156,12 +158,13 @@ def register_pdf_association(exe_path: Optional[str] = None) -> Dict:
     cmd_val = f'"{exe}" "{app_script}" "%1"' if use_pythonw else f'"{exe}" "%1"'
 
     # 1. ProgID definition
-    _reg_set(hkcu, rf"Software\Classes\{PROG_ID}", "", winreg.REG_SZ, "PrintShop PDF Studio Document")
-    _reg_set(hkcu, rf"Software\Classes\{PROG_ID}", "FriendlyTypeName", winreg.REG_SZ, "مستند PDF — PrintShop PDF Studio")
+    _reg_set(hkcu, rf"Software\Classes\{PROG_ID}", "", winreg.REG_SZ, "CIPHER PDF Studio Document")
+    _reg_set(hkcu, rf"Software\Classes\{PROG_ID}", "FriendlyTypeName", winreg.REG_SZ, f"مستند PDF — {APP_DISPLAY_NAME}")
     _reg_set(hkcu, rf"Software\Classes\{PROG_ID}\DefaultIcon", "", winreg.REG_SZ, icon_val)
-    _reg_set(hkcu, rf"Software\Classes\{PROG_ID}\shell\open", "", winreg.REG_SZ, f"فتح بواسطة {APP_NAME}")
-    _reg_set(hkcu, rf"Software\Classes\{PROG_ID}\shell\open", "FriendlyAppName", winreg.REG_SZ, APP_NAME)
+    _reg_set(hkcu, rf"Software\Classes\{PROG_ID}\shell\open", "", winreg.REG_SZ, f"فتح بواسطة {APP_DISPLAY_NAME}")
+    _reg_set(hkcu, rf"Software\Classes\{PROG_ID}\shell\open", "FriendlyAppName", winreg.REG_SZ, APP_DISPLAY_NAME)
     _reg_set(hkcu, rf"Software\Classes\{PROG_ID}\shell\open", "Icon", winreg.REG_SZ, icon_val)
+    _reg_delete_value_if_exists(hkcu, rf"Software\Classes\{PROG_ID}\shell\open\command", "DelegateExecute")
     _reg_set(hkcu, rf"Software\Classes\{PROG_ID}\shell\open\command", "", winreg.REG_SZ, cmd_val)
 
     # 2. Extension OpenWithProgids
@@ -170,14 +173,15 @@ def register_pdf_association(exe_path: Optional[str] = None) -> Dict:
     # 3. Applications\<exe_name> (required for "Open with -> Choose another app on this PC")
     app_key = rf"Software\Classes\Applications\{exe_name}"
     _reg_delete_value_if_exists(hkcu, app_key, "NoOpenWith")
-    _reg_set(hkcu, app_key, "FriendlyAppName", winreg.REG_SZ, APP_NAME)
+    _reg_set(hkcu, app_key, "FriendlyAppName", winreg.REG_SZ, APP_DISPLAY_NAME)
     _reg_set(hkcu, rf"{app_key}\DefaultIcon", "", winreg.REG_SZ, icon_val)
     _reg_set(hkcu, rf"{app_key}\SupportedTypes", ".pdf", winreg.REG_SZ, "")
-    _reg_set(hkcu, rf"{app_key}\shell\open", "FriendlyAppName", winreg.REG_SZ, APP_NAME)
+    _reg_set(hkcu, rf"{app_key}\shell\open", "FriendlyAppName", winreg.REG_SZ, APP_DISPLAY_NAME)
+    _reg_delete_value_if_exists(hkcu, rf"{app_key}\shell\open\command", "DelegateExecute")
     _reg_set(hkcu, rf"{app_key}\shell\open\command", "", winreg.REG_SZ, cmd_val)
 
     # 4. Default Apps / Capabilities & RegisteredApplications
-    _reg_set(hkcu, CAP_SUBKEY, "ApplicationName", winreg.REG_SZ, APP_NAME)
+    _reg_set(hkcu, CAP_SUBKEY, "ApplicationName", winreg.REG_SZ, APP_DISPLAY_NAME)
     _reg_set(hkcu, CAP_SUBKEY, "ApplicationDescription", winreg.REG_SZ, APP_DESC)
     _reg_set(hkcu, CAP_SUBKEY, "ApplicationIcon", winreg.REG_SZ, icon_val)
     _reg_set(hkcu, rf"{CAP_SUBKEY}\FileAssociations", ".pdf", winreg.REG_SZ, PROG_ID)
@@ -398,6 +402,28 @@ def stamp_window_taskbar_identity(hwnd: int, exe_path: Optional[str] = None) -> 
                 pass
 
 
+def _get_pdf_user_choice_prog_ids() -> list[str]:
+    import winreg
+
+    hkcu = winreg.HKEY_CURRENT_USER
+    out: list[str] = []
+    for subkey in (USER_CHOICE_LATEST_SUBKEY, USER_CHOICE_SUBKEY):
+        pid = _read_reg_str(hkcu, subkey, "ProgId").strip()
+        if pid and pid.lower() not in {x.lower() for x in out}:
+            out.append(pid)
+    return out
+
+
+def _extract_cmd_exe_path(cmd: str) -> str:
+    s = (cmd or "").strip()
+    if not s:
+        return ""
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        return s[1:end] if end > 1 else ""
+    return s.split()[0]
+
+
 def ensure_pdf_open_command() -> Dict:
     """Ensure our HKCU shell open commands always pass '"%1"' and point to this live installation."""
     if os.name != "nt":
@@ -421,25 +447,67 @@ def ensure_pdf_open_command() -> Dict:
         exe_name = os.path.basename(exe)
         changed = False
 
-        # Repair PrintShopPDFStudio.PDF command if missing/stale or lacking "%1"
+        # If base ProgID or Default Apps registration is missing, run full registration first
         prog_cmd_key = rf"Software\Classes\{PROG_ID}\shell\open\command"
         cur_prog_cmd = _read_reg_str(hkcu, prog_cmd_key, "")
-        if cur_prog_cmd and cur_prog_cmd != want_cmd:
+        cap_prog = _read_reg_str(hkcu, rf"{CAP_SUBKEY}\FileAssociations", ".pdf")
+        if (not cur_prog_cmd) or (cap_prog != PROG_ID):
+            register_pdf_association(None if use_pythonw else exe)
+            cur_prog_cmd = _read_reg_str(hkcu, prog_cmd_key, "")
+            changed = True
+
+        # Repair PrintShopPDFStudio.PDF command if stale or missing "%1"
+        if cur_prog_cmd != want_cmd:
+            _reg_delete_value_if_exists(hkcu, prog_cmd_key, "DelegateExecute")
             _reg_set(hkcu, prog_cmd_key, "", winreg.REG_SZ, want_cmd)
             changed = True
 
-        # Repair Applications\<exe_name> only when it already belongs to our app (or pythonw inside CIPHER)
-        app_cmd_key = rf"Software\Classes\Applications\{exe_name}\shell\open\command"
+        user_choices = _get_pdf_user_choice_prog_ids()
+        uc_lows = {u.lower() for u in user_choices}
+
+        # Repair Applications\<exe_name> whenever it belongs to our app OR Windows UserChoice points to it
+        app_key = rf"Software\Classes\Applications\{exe_name}"
+        app_cmd_key = rf"{app_key}\shell\open\command"
         cur_app_cmd = _read_reg_str(hkcu, app_cmd_key, "")
         is_our_app_cmd = (
             not cur_app_cmd
             or "app.py" in cur_app_cmd.lower()
             or "cipher" in cur_app_cmd.lower()
             or "printshop" in cur_app_cmd.lower()
+            or f"applications\\{exe_name.lower()}" in uc_lows
         )
         if is_our_app_cmd and cur_app_cmd != want_cmd:
+            _reg_delete_value_if_exists(hkcu, app_key, "NoOpenWith")
+            _reg_delete_value_if_exists(hkcu, app_cmd_key, "DelegateExecute")
+            _reg_set(hkcu, app_key, "FriendlyAppName", winreg.REG_SZ, APP_DISPLAY_NAME)
+            _reg_set(hkcu, rf"{app_key}\SupportedTypes", ".pdf", winreg.REG_SZ, "")
             _reg_set(hkcu, app_cmd_key, "", winreg.REG_SZ, want_cmd)
             changed = True
+
+        # Repair any active UserChoice ProgID that belongs to us (e.g. user migrated from .exe to Defender-safe ZIP)
+        for uc in user_choices:
+            if not _is_our_prog_id(uc):
+                continue
+            uc_cmd_key = rf"Software\Classes\{uc}\shell\open\command"
+            cur_uc_cmd = _read_reg_str(hkcu, uc_cmd_key, "")
+            if cur_uc_cmd != want_cmd:
+                _reg_delete_value_if_exists(hkcu, rf"Software\Classes\{uc}", "NoOpenWith")
+                _reg_delete_value_if_exists(hkcu, uc_cmd_key, "DelegateExecute")
+                _reg_set(hkcu, uc_cmd_key, "", winreg.REG_SZ, want_cmd)
+                changed = True
+
+        # If a team PC had a legacy .exe Applications key whose EXE was removed, redirect it to this live install
+        for legacy_exe in LEGACY_APP_EXE_NAMES:
+            if legacy_exe.lower() == exe_name.lower():
+                continue
+            leg_cmd_key = rf"Software\Classes\Applications\{legacy_exe}\shell\open\command"
+            cur_leg_cmd = _read_reg_str(hkcu, leg_cmd_key, "")
+            if cur_leg_cmd and cur_leg_cmd != want_cmd:
+                leg_target = _extract_cmd_exe_path(cur_leg_cmd)
+                if (not leg_target) or (not os.path.isfile(leg_target)):
+                    _reg_delete_value_if_exists(hkcu, leg_cmd_key, "DelegateExecute")
+                    _reg_set(hkcu, leg_cmd_key, "", winreg.REG_SZ, want_cmd)
+                    changed = True
 
         if changed:
             _notify_shell_assoc_changed(refresh_cache=False)
@@ -640,7 +708,7 @@ def register_pdf_thumbnail_handler(exe_path: Optional[str] = None, notify: bool 
                 _reg_set(hkcu, rf"{ik}\DefaultIcon", "", winreg.REG_SZ, icon_val)
                 if _read_reg_str(hkcu, rf"{ik}\shell\open\command", ""):
                     _reg_set(hkcu, rf"{ik}\shell\open", "Icon", winreg.REG_SZ, icon_val)
-            _reg_set(hkcu, rf"Software\Classes\{PROG_ID}\Application", "ApplicationName", winreg.REG_SZ, APP_NAME)
+            _reg_set(hkcu, rf"Software\Classes\{PROG_ID}\Application", "ApplicationName", winreg.REG_SZ, APP_DISPLAY_NAME)
             _reg_set(hkcu, rf"Software\Classes\{PROG_ID}\Application", "ApplicationIcon", winreg.REG_SZ, icon_val)
             if _read_reg_str(hkcu, CAP_SUBKEY, "ApplicationName"):
                 _reg_set(hkcu, CAP_SUBKEY, "ApplicationIcon", winreg.REG_SZ, icon_val)
@@ -679,11 +747,12 @@ def get_pdf_association_status(exe_path: Optional[str] = None) -> Dict:
     exe = resolve_app_exe_path(exe_path)
     cap_prog = _read_reg_str(hkcu, rf"{CAP_SUBKEY}\FileAssociations", ".pdf")
     cmd_val = _read_reg_str(hkcu, rf"Software\Classes\{PROG_ID}\shell\open\command", "")
-    user_choice = _read_reg_str(hkcu, USER_CHOICE_SUBKEY, "ProgId")
+    user_choices = _get_pdf_user_choice_prog_ids()
+    user_choice = user_choices[0] if user_choices else ""
     registered = (cap_prog == PROG_ID) and bool(cmd_val)
     return {
         "registered": registered,
-        "is_default": user_choice == PROG_ID,
+        "is_default": any(_is_our_prog_id(u) for u in user_choices),
         "current_default_prog_id": user_choice,
         "prog_id": PROG_ID,
         "exe_path": exe,

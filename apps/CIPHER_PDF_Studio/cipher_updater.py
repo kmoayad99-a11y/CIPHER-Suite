@@ -136,6 +136,7 @@ def _prompt_and_relaunch(app_dir: str, app_name: str, new_ver: str, stage: str) 
     cmd_path = os.path.join(tempfile.gettempdir(), f"cipher_apply_{os.getpid()}.cmd")
     script = (
         "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
         f"set PID={os.getpid()}\r\n"
         ":wait\r\n"
         "tasklist /FI \"PID eq %PID%\" 2>NUL | find /I \"%PID%\" >NUL\r\n"
@@ -145,7 +146,7 @@ def _prompt_and_relaunch(app_dir: str, app_name: str, new_ver: str, stage: str) 
         f"{launch_line}\r\n"
         "del /F /Q \"%~f0\" 2>NUL\r\n"
     )
-    with open(cmd_path, "w", encoding="utf-8") as fh:
+    with open(cmd_path, "w", encoding="utf-8", newline="") as fh:
         fh.write(script)
     # Remove own instance.json before abrupt os._exit(0) so relaunched process starts cleanly
     try:

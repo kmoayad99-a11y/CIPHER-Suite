@@ -56,9 +56,20 @@ def _is_supported_file(path: str) -> bool:
 
 
 def _normalize_cli_candidate(raw: str) -> str:
-    clean = str(raw or "").strip().strip('"').strip("'").strip()
-    if clean.lower().startswith("file:///"):
+    clean = str(raw or "").strip()
+    while len(clean) >= 2 and clean[0] == clean[-1] and clean[0] in ('"', "'"):
+        clean = clean[1:-1].strip()
+    low = clean.lower()
+    if low.startswith("file:///"):
         clean = unquote(urlparse(clean).path).lstrip("/").replace("/", "\\")
+    elif low.startswith("file://"):
+        parsed = urlparse(clean)
+        host = unquote(parsed.netloc or "")
+        path_part = unquote(parsed.path or "").replace("/", "\\")
+        if host:
+            clean = f"\\\\{host}{path_part}"
+        else:
+            clean = path_part.lstrip("\\")
     return clean
 
 
@@ -127,7 +138,12 @@ def _find_app_window_hwnd() -> int:
                 n = user32.GetWindowTextW(hwnd, buf, 512)
                 if n > 0:
                     title = buf.value
-                    if "CIPHER PDF Studio" in title or "PrintShop PDF Studio" in title:
+                    # Match the exact app window title so unrelated browser tabs mentioning the name never match
+                    if (
+                        title.startswith("CIPHER PDF Studio —")
+                        or title == "CIPHER PDF Studio"
+                        or "PrintShop PDF Studio" in title
+                    ):
                         proc_nm = _hwnd_process_basename(int(hwnd))
                         if (not proc_nm) or (proc_nm in _BROWSER_PROC_NAMES):
                             found[0] = int(hwnd)
@@ -151,15 +167,69 @@ def _focus_existing_window() -> bool:
     if not hwnd:
         return False
     try:
+        import ctypes
         import win32con
         import win32gui
 
         if win32gui.IsIconic(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        win32gui.SetForegroundWindow(hwnd)
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        fg = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            win32gui.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(fg_tid, cur_tid, False)
     except Exception:
         pass
     return True
+
+
+def _acquire_startup_mutex(timeout_ms: int = 8000):
+    """Serialize concurrent launches (e.g. double-clicking multiple PDFs) so only one server owns instance.json."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        h = kernel32.CreateMutexW(None, False, "Local\\CIPHER_PDF_Studio_Startup_Lock")
+        if not h:
+            return None
+        WAIT_OBJECT_0 = 0x00000000
+        WAIT_ABANDONED = 0x00000080
+        rc = kernel32.WaitForSingleObject(h, int(timeout_ms))
+        if rc in (WAIT_OBJECT_0, WAIT_ABANDONED):
+            return h
+        kernel32.CloseHandle(h)
+        return None
+    except Exception:
+        return None
+
+
+def _release_startup_mutex(handle) -> None:
+    if not handle or os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.ReleaseMutex(handle)
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
 
 
 def _cleanup_dead_instance(base_url: str = "") -> None:
@@ -190,25 +260,42 @@ def _try_forward_to_running_instance(pdf_paths: list[str]) -> bool:
             _cleanup_dead_instance("")
             return False
         base = f"http://127.0.0.1:{port}"
-        with _LOCAL_OPENER.open(Request(base + "/api/health", method="GET"), timeout=1.5) as resp:
-            if resp.status != 200:
-                _cleanup_dead_instance("")
-                return False
-            health = json.loads(resp.read().decode("utf-8"))
-            if not health.get("ok"):
-                _cleanup_dead_instance("")
-                return False
+        health = None
+        last_exc = None
+        for attempt in range(2):
+            try:
+                with _LOCAL_OPENER.open(Request(base + "/api/health", method="GET"), timeout=2.5) as resp:
+                    if resp.status == 200:
+                        health = json.loads(resp.read().decode("utf-8"))
+                        break
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.15)
+        if not isinstance(health, dict) or not health.get("ok"):
+            if last_exc is not None:
+                raise last_exc
+            _cleanup_dead_instance("")
+            return False
 
         has_window = _has_visible_app_window()
         hb_age = float(health.get("last_heartbeat_age", 999.0))
         uptime = float(health.get("uptime_sec", 999.0))
         has_ping = bool(health.get("has_client_ping", False))
-        # Active client pings every 1.5s; also never kill a fresh instance whose browser is still starting (<10s)
-        client_alive = has_ping and hb_age <= 5.0
-        just_started = (not has_ping) and uptime < 10.0
-        if not (has_window or client_alive or just_started):
-            _cleanup_dead_instance(base)
-            return False
+        # Active client pings every 1.5s; also wait briefly if browser window is mid-startup (<12s)
+        client_alive = has_ping and hb_age <= 4.5
+        just_started = (not has_ping) and uptime < 12.0
+        if not has_window and not just_started:
+            # Never forward a double-clicked PDF into a windowless server that is shutting down after user closed X
+            if client_alive:
+                for _ in range(4):
+                    time.sleep(0.1)
+                    if _has_visible_app_window():
+                        has_window = True
+                        break
+            if not has_window:
+                _cleanup_dead_instance(base)
+                return False
 
         if pdf_paths:
             payload = json.dumps({"paths": pdf_paths, "external": True}, ensure_ascii=False).encode("utf-8")
@@ -219,24 +306,24 @@ def _try_forward_to_running_instance(pdf_paths: list[str]) -> bool:
                 method="POST",
             )
             try:
-                with _LOCAL_OPENER.open(req, timeout=15.0) as open_resp:
-                    open_resp.read()
+                with _LOCAL_OPENER.open(req, timeout=45.0) as open_resp:
+                    res_data = json.loads(open_resp.read().decode("utf-8") or "{}")
+                    if res_data.get("errors"):
+                        _log_launch(f"Forward open-path partial/errors: {res_data.get('errors')}")
             except HTTPError as he:
                 _log_launch(f"Forward open-path HTTP {he.code} for {pdf_paths}")
-                if has_window or client_alive:
+                if has_window:
                     _focus_existing_window()
                     return True
                 return False
 
         if just_started and not has_window:
-            for _ in range(15):
+            for _ in range(20):
                 if _focus_existing_window():
                     return True
                 time.sleep(0.15)
             return True
         if _focus_existing_window():
-            return True
-        if client_alive:
             return True
         _cleanup_dead_instance(base)
         return False
@@ -447,55 +534,62 @@ def main() -> int:
         pass
 
     pdf_paths = _extract_cli_file_paths(args)
+    raw_non_flags = [a for a in args if a and not str(a).startswith("--")]
+    if raw_non_flags and not pdf_paths:
+        _log_launch(f"Unresolved CLI file args: {raw_non_flags!r} (cwd={os.getcwd()!r})")
 
-    if pdf_paths and _try_forward_to_running_instance(pdf_paths):
-        return 0
-
+    startup_mutex = _acquire_startup_mutex()
     try:
-        import cipher_updater
-        _base_dir = os.path.dirname(os.path.abspath(__file__))
-        cipher_updater.start_background_update_check(_base_dir, delay_sec=4.0)
-    except Exception:
-        pass
+        if pdf_paths and _try_forward_to_running_instance(pdf_paths):
+            return 0
 
-    # Keep Windows Explorer shell open command ("%1"), taskbar shortcut AUMID & PDF thumbnail handler intact
-    def _ensure_shell_hooks() -> None:
         try:
-            from engine import win_assoc as _wa
-            _wa.ensure_pdf_open_command()
-            _wa.ensure_shortcuts_aumid()
-            _wa.ensure_pdf_thumbnail_handler()
+            import cipher_updater
+            _base_dir = os.path.dirname(os.path.abspath(__file__))
+            cipher_updater.start_background_update_check(_base_dir, delay_sec=4.0)
         except Exception:
             pass
 
-    threading.Thread(target=_ensure_shell_hooks, daemon=True, name="CipherPdfShellReg").start()
+        # Keep Windows Explorer shell open command ("%1"), taskbar shortcut AUMID & PDF thumbnail handler intact
+        def _ensure_shell_hooks() -> None:
+            try:
+                from engine import win_assoc as _wa
+                _wa.ensure_pdf_open_command()
+                _wa.ensure_shortcuts_aumid()
+                _wa.ensure_pdf_thumbnail_handler()
+            except Exception:
+                pass
 
-    from build_icon import generate_app_icons
-    from server import APP_DIR, create_server
+        threading.Thread(target=_ensure_shell_hooks, daemon=True, name="CipherPdfShellReg").start()
 
-    assets_dir = os.path.join(APP_DIR, "assets")
-    if not os.path.isfile(os.path.join(assets_dir, "app_icon.png")):
-        try:
-            generate_app_icons(assets_dir)
-        except Exception:
-            pass
+        from build_icon import generate_app_icons
+        from server import APP_DIR, create_server
 
-    stop_event = threading.Event()
-    server = create_server("127.0.0.1", 0, on_shutdown=stop_event.set)
-    port = server.server_address[1]
+        assets_dir = os.path.join(APP_DIR, "assets")
+        if not os.path.isfile(os.path.join(assets_dir, "app_icon.png")):
+            try:
+                generate_app_icons(assets_dir)
+            except Exception:
+                pass
 
-    # Pre-open any PDF/image files passed via double-click or Open With BEFORE writing instance.json & launching UI
-    for fp in pdf_paths:
-        try:
-            server.store.open_file(fp)
-        except Exception as exc:
-            err_msg = f"تعذر فتح «{os.path.basename(fp)}»: {exc}"
-            server.startup_warnings.append(err_msg)
-            _log_launch(f"Startup open_file failed for {fp}: {exc}")
+        stop_event = threading.Event()
+        server = create_server("127.0.0.1", 0, on_shutdown=stop_event.set)
+        port = server.server_address[1]
 
-    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    srv_thread.start()
-    _write_instance_file(port)
+        # Pre-open any PDF/image files passed via double-click or Open With BEFORE writing instance.json & launching UI
+        for fp in pdf_paths:
+            try:
+                server.store.open_file(fp)
+            except Exception as exc:
+                err_msg = f"تعذر فتح «{os.path.basename(fp)}»: {exc}"
+                server.startup_warnings.append(err_msg)
+                _log_launch(f"Startup open_file failed for {fp}: {exc}")
+
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        _write_instance_file(port)
+    finally:
+        _release_startup_mutex(startup_mutex)
 
     url = f"http://127.0.0.1:{port}/"
     browser_exe = _find_app_browser()
@@ -560,7 +654,8 @@ def main() -> int:
                 continue
             win_open = bool(hwnd_cur)
             if server.has_client_ping:
-                if since_ping > 18.0 and (not browser_alive) and (not win_open):
+                # Exit promptly after window closes and heartbeats stop, even if Edge keeps a background process alive
+                if (not win_open) and since_ping > 6.0:
                     break
             else:
                 if (not browser_alive) and (not win_open) and (time.time() - start_ts) > 25.0:

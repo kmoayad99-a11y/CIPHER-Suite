@@ -192,6 +192,7 @@ def _persist_printer_state(
     app_overrides: Optional[Dict[str, Any]] = None,
     ui_cfg: Optional[Dict[str, Any]] = None,
     set_as_last: bool = True,
+    merge_ui_cfg: bool = False,
 ) -> None:
     prefs = _load_print_prefs()
     with _CACHE_LOCK:
@@ -220,7 +221,15 @@ def _persist_printer_state(
             prefs["last_printer"] = printer_name
 
         if isinstance(ui_cfg, dict):
-            kept: Dict[str, Any] = {}
+            cur_lcfg = prefs.get("last_print_cfg")
+            if merge_ui_cfg and isinstance(cur_lcfg, dict):
+                kept: Dict[str, Any] = dict(cur_lcfg)
+                if cur_lcfg.get("printer") and cur_lcfg.get("printer") != printer_name:
+                    # Drop previous printer's hardware-specific fields when switching to another printer
+                    for hw_k in ("grayscale", "duplex", "paper_id", "paper_w_mm", "paper_h_mm", "form_name", "from_driver_properties"):
+                        kept.pop(hw_k, None)
+            else:
+                kept = {}
             for k in _UI_CFG_PERSIST_KEYS:
                 if k in ui_cfg and ui_cfg[k] is not None:
                     kept[k] = ui_cfg[k]
@@ -242,21 +251,23 @@ def _persist_printer_state(
             prefs["last_print_cfg"] = kept
         elif isinstance(settings, dict) and settings:
             cur_lcfg = prefs.get("last_print_cfg")
-            if isinstance(cur_lcfg, dict) and (not cur_lcfg.get("printer") or cur_lcfg.get("printer") == printer_name):
-                updated_lcfg = dict(cur_lcfg)
-                updated_lcfg["printer"] = printer_name
-                updated_lcfg["from_driver_properties"] = True
-                for sk, pk in (
-                    ("grayscale", "grayscale"),
-                    ("duplex", "duplex"),
-                    ("paper_size_id", "paper_id"),
-                    ("paper_w_mm", "paper_w_mm"),
-                    ("paper_h_mm", "paper_h_mm"),
-                    ("form_name", "form_name"),
-                ):
-                    if sk in settings and settings[sk] is not None:
-                        updated_lcfg[pk] = settings[sk]
-                prefs["last_print_cfg"] = updated_lcfg
+            updated_lcfg = dict(cur_lcfg) if isinstance(cur_lcfg, dict) else {}
+            updated_lcfg["printer"] = printer_name
+            updated_lcfg["from_driver_properties"] = True
+            updated_lcfg.pop("copies", None)
+            updated_lcfg.pop("orientation", None)
+            updated_lcfg.pop("collate", None)
+            for sk, pk in (
+                ("grayscale", "grayscale"),
+                ("duplex", "duplex"),
+                ("paper_size_id", "paper_id"),
+                ("paper_w_mm", "paper_w_mm"),
+                ("paper_h_mm", "paper_h_mm"),
+                ("form_name", "form_name"),
+            ):
+                if sk in settings and settings[sk] is not None:
+                    updated_lcfg[pk] = settings[sk]
+            prefs["last_print_cfg"] = updated_lcfg
 
         _save_print_prefs_unlocked()
 
@@ -1467,11 +1478,32 @@ def get_printer_settings(printer_name: str, force_refresh: bool = False) -> Dict
 
 
 def sync_printer_settings(printer_name: str, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Push app print UI settings into the cached printer DEVMODE safely and update settings cache."""
+    """Push app print UI settings into the cached printer DEVMODE safely and update session prefs."""
     if not printer_name:
         raise ValueError("يرجى اختيار طابعة أولاً.")
     prefs = _load_print_prefs()
     req = dict(cfg or {})
+    if req.get("ui_only"):
+        with _CACHE_LOCK:
+            cur_s = dict(_SETTINGS_CACHE.get(printer_name) or {})
+        _persist_printer_state(
+            printer_name,
+            None,
+            cur_s,
+            app_overrides=None,
+            ui_cfg=req,
+            set_as_last=True,
+            merge_ui_cfg=True,
+        )
+        saved = get_saved_print_prefs()
+        return {
+            "ok": True,
+            "printer": printer_name,
+            "settings": cur_s,
+            "last_printer": saved["last_printer"],
+            "last_print_cfg": saved["last_print_cfg"],
+        }
+
     cf_raw = req.get("changed_fields")
     changed_keys: Optional[Set[str]] = None
     if isinstance(cf_raw, (list, tuple, set)) and len(cf_raw) > 0:
@@ -1583,7 +1615,23 @@ def sync_printer_settings(printer_name: str, cfg: Optional[Dict[str, Any]] = Non
             settings = _merge_with_app_overrides(printer_name, drv)
             with _CACHE_LOCK:
                 _SETTINGS_CACHE[printer_name] = dict(settings)
-            return {"ok": True, "printer": printer_name, "settings": settings}
+            _persist_printer_state(
+                printer_name,
+                dm,
+                settings,
+                app_overrides=ov,
+                ui_cfg=req,
+                set_as_last=True,
+                merge_ui_cfg=True,
+            )
+            saved = get_saved_print_prefs()
+            return {
+                "ok": True,
+                "printer": printer_name,
+                "settings": settings,
+                "last_printer": saved["last_printer"],
+                "last_print_cfg": saved["last_print_cfg"],
+            }
         finally:
             win32print.ClosePrinter(h)
 
@@ -1752,13 +1800,18 @@ def open_printer_properties(printer_name: str, app_cfg: Optional[Dict[str, Any]]
                     _DEVMODE_CACHE[printer_name] = dm_out
                     _APP_OVERRIDES_CACHE.pop(printer_name, None)
                     _SETTINGS_CACHE[printer_name] = dict(settings)
+                props_ui_cfg = None
+                if isinstance(app_cfg, dict) and app_cfg:
+                    props_ui_cfg = dict(app_cfg)
+                    props_ui_cfg["from_driver_properties"] = True
                 _persist_printer_state(
                     printer_name,
                     dm_out,
                     settings,
                     app_overrides={},
-                    ui_cfg=None,
+                    ui_cfg=props_ui_cfg,
                     set_as_last=True,
+                    merge_ui_cfg=True,
                 )
             else:
                 if cached_settings:

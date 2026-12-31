@@ -232,7 +232,8 @@ def write_installer_cmd(pkg_root: Path, spec: dict) -> None:
     disp = spec["display_name"]
     ico_rel = spec["icon_rel"]
     reg_line = (
-        f'    "%DEST%\\runtime\\pythonw.exe" "%DEST%\\app\\app.py" --register-pdf\r\n'
+        'echo Registering PDF file association...\r\n'
+        '"%DEST%\\runtime\\python.exe" "%DEST%\\app\\app.py" --register-pdf >nul 2>&1\r\n'
         if spec.get("register_pdf")
         else ""
     )
@@ -282,7 +283,8 @@ def write_installer_cmd(pkg_root: Path, spec: dict) -> None:
         "start \"\" \"%DEST%\\runtime\\pythonw.exe\" \"%DEST%\\app\\app.py\"\r\n"
         "exit /b 0\r\n"
     )
-    (pkg_root / f"Install_{folder}.cmd").write_text(cmd_text, encoding="utf-8")
+    with open(pkg_root / f"Install_{folder}.cmd", "w", encoding="utf-8", newline="") as fh:
+        fh.write(cmd_text)
 
 
 def verify_zero_unsigned_exes(pkg_root: Path) -> None:

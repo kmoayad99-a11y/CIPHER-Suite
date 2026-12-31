@@ -1589,6 +1589,9 @@
     render();
   }
 
+  // Tracks any in-flight print sync across rapid tab switches so the next tab always reads fresh server state
+  var lastGlobalPrintSyncPromise = Promise.resolve();
+
   // -------------------------------------------------------------------------
   // Exact Adobe Acrobat Print Dialog (Real Windows Printers + 4 Sizing Modes)
   // -------------------------------------------------------------------------
@@ -1756,29 +1759,36 @@
     var previewSeq = 0;
     var previewController = null;
     var syncTimer = null;
+    var uiSyncTimer = null;
     var syncInFlight = false;
     var syncPromise = Promise.resolve();
     var pendingSync = null;
+    var pendingUiSyncPayload = null;
     var dirtySinceDriverSync = {};
     var userTouchedOnCurrentPrinter = {};
     var fromDriverProperties = false;
     var isApplyingDriverSync = false;
+    var userModifiedInDialog = false;
 
     function isModalAlive() {
       return Boolean(printerSel && document.body.contains(printerSel));
     }
 
     function updatePrintersCacheEntry(pName, settings, extraMeta) {
-      if (!pName || !settings) return;
-      cachedSettingsMap[pName] = Object.assign({}, settings);
-      if (ctx.printersCache) {
-        if (!ctx.printersCache.cached_settings) ctx.printersCache.cached_settings = {};
-        ctx.printersCache.cached_settings[pName] = Object.assign({}, settings);
-        if (extraMeta && typeof extraMeta === "object") {
-          if (extraMeta.last_printer) ctx.printersCache.last_printer = extraMeta.last_printer;
-          if (extraMeta.last_print_cfg) ctx.printersCache.last_print_cfg = Object.assign({}, extraMeta.last_print_cfg);
+      if (pName && settings && typeof settings === "object" && Object.keys(settings).length > 0) {
+        cachedSettingsMap[pName] = Object.assign({}, settings);
+      }
+      var cache = ctx.printersCache;
+      if (cache) {
+        if (pName && settings && typeof settings === "object" && Object.keys(settings).length > 0) {
+          if (!cache.cached_settings) cache.cached_settings = {};
+          cache.cached_settings[pName] = Object.assign({}, settings);
         }
-        if (typeof ctx.setPrintersCache === "function") ctx.setPrintersCache(ctx.printersCache);
+        if (extraMeta && typeof extraMeta === "object") {
+          if (extraMeta.last_printer) cache.last_printer = extraMeta.last_printer;
+          if (extraMeta.last_print_cfg) cache.last_print_cfg = Object.assign({}, extraMeta.last_print_cfg);
+        }
+        if (typeof ctx.setPrintersCache === "function") ctx.setPrintersCache(cache);
       }
     }
 
@@ -1845,7 +1855,9 @@
         orientation: orientEl ? orientEl.value : "auto",
         paper_id: pInfo.paper_id,
         paper_w_mm: pInfo.w_mm,
-        paper_h_mm: pInfo.h_mm
+        paper_h_mm: pInfo.h_mm,
+        from_driver_properties: fromDriverProperties,
+        _doc_id: doc.doc_id
       };
     }
 
@@ -2044,12 +2056,16 @@
       syncInFlight = true;
       var payload = Object.assign({}, item.cfg, { changed_fields: Object.keys(item.fields) });
       syncPromise = ctx.api("POST", "/api/printers/sync", payload).then(function (r) {
-        if (r && r.ok && r.settings) {
-          updatePrintersCacheEntry(item.printer, r.settings);
+        if (r && r.ok) {
+          var meta = { last_printer: r.last_printer || item.printer };
+          if (r.last_print_cfg && typeof r.last_print_cfg === "object") {
+            meta.last_print_cfg = r.last_print_cfg;
+          }
+          updatePrintersCacheEntry(item.printer, r.settings || null, meta);
         }
         if (isModalAlive() && printerSel.value === item.printer && r && r.ok) {
           var b = document.getElementById("pr-sync-badge");
-          if (b) b.textContent = "🔄 الإعدادات متزامنة ومحدّثة لدى: " + item.printer;
+          if (b) b.textContent = "🔄 الإعدادات متزامنة عبر جميع الملفات: " + item.printer;
         }
         return r;
       }).catch(function () {
@@ -2060,20 +2076,92 @@
           dispatchQueuedSync();
         }
       });
+      lastGlobalPrintSyncPromise = syncPromise;
       return syncPromise;
+    }
+
+    function dispatchUiOnlySync() {
+      clearTimeout(uiSyncTimer);
+      uiSyncTimer = null;
+      if (!pendingUiSyncPayload) return syncPromise;
+      var payload = pendingUiSyncPayload;
+      pendingUiSyncPayload = null;
+      var p = ctx.api("POST", "/api/printers/sync", payload).then(function (r) {
+        if (r && r.ok) {
+          var meta = { last_printer: r.last_printer || payload.printer };
+          if (r.last_print_cfg && typeof r.last_print_cfg === "object") {
+            meta.last_print_cfg = r.last_print_cfg;
+          }
+          updatePrintersCacheEntry(payload.printer, r.settings || null, meta);
+        }
+        return r;
+      }).catch(function () { return null; });
+      syncPromise = syncPromise.then(function () { return p; }, function () { return p; });
+      lastGlobalPrintSyncPromise = syncPromise;
+      return syncPromise;
+    }
+
+    function buildSessionUiPayload(omitHardwareFields) {
+      var cfg = collectCfg();
+      delete cfg.copies;
+      delete cfg.orientation;
+      delete cfg.collate;
+      if (omitHardwareFields) {
+        delete cfg.grayscale;
+        delete cfg.duplex;
+        delete cfg.paper_id;
+        delete cfg.paper_w_mm;
+        delete cfg.paper_h_mm;
+        delete cfg.from_driver_properties;
+      }
+      return Object.assign({}, cfg, { ui_only: true });
+    }
+
+    function enqueueSessionUiSync(immediate, omitHardwareFields) {
+      if (isApplyingDriverSync) return;
+      var pName = printerSel ? printerSel.value : "";
+      if (!pName) return;
+      userModifiedInDialog = true;
+      var payload = buildSessionUiPayload(Boolean(omitHardwareFields));
+      var localCfg = Object.assign({}, payload);
+      delete localCfg.ui_only;
+      if (omitHardwareFields && cachedSettingsMap[pName]) {
+        var cs = cachedSettingsMap[pName];
+        if (typeof cs.grayscale === "boolean") localCfg.grayscale = cs.grayscale;
+        if (cs.duplex) localCfg.duplex = cs.duplex;
+        if (cs.paper_size_id != null) localCfg.paper_id = cs.paper_size_id;
+        if (cs.paper_w_mm) localCfg.paper_w_mm = cs.paper_w_mm;
+        if (cs.paper_h_mm) localCfg.paper_h_mm = cs.paper_h_mm;
+      }
+      updatePrintersCacheEntry(pName, null, { last_printer: pName, last_print_cfg: localCfg });
+      pendingUiSyncPayload = payload;
+      clearTimeout(uiSyncTimer);
+      if (immediate) {
+        dispatchUiOnlySync();
+      } else {
+        uiSyncTimer = setTimeout(function () {
+          if (pendingUiSyncPayload) dispatchUiOnlySync();
+        }, 120);
+      }
     }
 
     function flushPendingSync() {
       clearTimeout(syncTimer);
       syncTimer = null;
+      clearTimeout(uiSyncTimer);
+      uiSyncTimer = null;
       if (pendingSync) {
-        return dispatchQueuedSync();
+        dispatchQueuedSync();
+      }
+      if (pendingUiSyncPayload) {
+        dispatchUiOnlySync();
       }
       return syncPromise;
     }
 
     function enqueueDriverSync(pName, cfg, changedList, immediate) {
       if (!pName || isApplyingDriverSync) return;
+      userModifiedInDialog = true;
       (changedList || []).forEach(function (k) {
         userTouchedOnCurrentPrinter[k] = true;
         dirtySinceDriverSync[k] = true;
@@ -2083,6 +2171,21 @@
       }
       var mergedFields = pendingSync ? Object.assign({}, pendingSync.fields) : {};
       (changedList || []).forEach(function (k) { mergedFields[k] = true; });
+      var localSnap = Object.assign({}, cfg);
+      delete localSnap.copies;
+      delete localSnap.orientation;
+      delete localSnap.collate;
+      var optSettings = cachedSettingsMap[pName] ? Object.assign({}, cachedSettingsMap[pName]) : null;
+      if (optSettings) {
+        if (mergedFields.grayscale) optSettings.grayscale = Boolean(cfg.grayscale);
+        if (mergedFields.duplex && cfg.duplex) optSettings.duplex = cfg.duplex;
+        if (mergedFields.paper) {
+          optSettings.paper_size_id = cfg.paper_id;
+          optSettings.paper_w_mm = cfg.paper_w_mm;
+          optSettings.paper_h_mm = cfg.paper_h_mm;
+        }
+      }
+      updatePrintersCacheEntry(pName, optSettings, { last_printer: pName, last_print_cfg: localSnap });
       pendingSync = {
         printer: pName,
         cfg: cfg,
@@ -2093,7 +2196,7 @@
         dispatchQueuedSync();
       } else {
         syncTimer = setTimeout(function () {
-          if (isModalAlive()) dispatchQueuedSync();
+          if (pendingSync) dispatchQueuedSync();
         }, 140);
       }
     }
@@ -2235,10 +2338,13 @@
         applyDriverSettingsToUi(cachedSettingsMap[activePrinterName], skipDriverFields);
         var b = document.getElementById("pr-sync-badge");
         if (b) b.textContent = savedLastPrinter && activePrinterName === savedLastPrinter
-          ? ("📌 محفوظ من آخر طباعة: " + activePrinterName)
+          ? ("📌 الإعدادات متزامنة عبر جميع الملفات: " + activePrinterName)
           : ("🔄 الإعدادات متزامنة مع خصائص: " + activePrinterName);
         refreshPreview(true);
       } else {
+        if (!forceSettingsRefresh && lastCfg && (!lastCfg.printer || lastCfg.printer === activePrinterName)) {
+          applyDriverSettingsToUi(lastCfg, skipDriverFields);
+        }
         refreshPreview(true);
         loadPrinterSettings(activePrinterName, Boolean(forceSettingsRefresh));
       }
@@ -2246,7 +2352,7 @@
 
     function abortDialogRequests() {
       clearTimeout(previewTimer);
-      clearTimeout(syncTimer);
+      flushPendingSync();
       if (previewController) { try { previewController.abort(); } catch (_e) {} }
       if (loadController) { try { loadController.abort(); } catch (_e) {} }
     }
@@ -2258,20 +2364,22 @@
       b.addEventListener("click", function () {
         activeTab = this.getAttribute("data-prtab");
         previewSheetIdx = 0;
+        enqueueSessionUiSync(false, false);
         refreshPreview(true);
       });
     });
     document.getElementById("pr-pages-expr").addEventListener("focus", function () {
       var r = document.querySelector('input[name="pr-range"][value="pages"]');
-      if (r && !r.checked) { r.checked = true; refreshPreview(true); }
+      if (r && !r.checked) { r.checked = true; enqueueSessionUiSync(false, false); refreshPreview(true); }
     });
     document.getElementById("pr-scale-pct").addEventListener("focus", function () {
       var r = document.querySelector('input[name="pr-sz"][value="custom"]');
-      if (r && !r.checked) { r.checked = true; refreshPreview(true); }
+      if (r && !r.checked) { r.checked = true; enqueueSessionUiSync(false, false); refreshPreview(true); }
     });
 
     printerSel.addEventListener("change", function () {
       var newPrinter = this.value;
+      userModifiedInDialog = true;
       if (activePrinterName && activePrinterName !== newPrinter) {
         flushPendingSync();
       }
@@ -2288,9 +2396,11 @@
       if (cachedSettingsMap[newPrinter]) {
         applyDriverSettingsToUi(cachedSettingsMap[newPrinter], { copies: true, orientation: true, collate: true });
         var b = document.getElementById("pr-sync-badge");
-        if (b) b.textContent = "🔄 الإعدادات متزامنة مع خصائص: " + newPrinter;
+        if (b) b.textContent = "🔄 الإعدادات متزامنة عبر جميع الملفات: " + newPrinter;
+        enqueueSessionUiSync(true, true);
         refreshPreview(true);
       } else {
+        enqueueSessionUiSync(true, true);
         loadPrinterSettings(newPrinter, false);
       }
     });
@@ -2328,6 +2438,7 @@
         if (!r || !isModalAlive() || printerSel.value !== pName) return;
         if (r.accepted && (r.settings || r.summary)) {
           var newSet = r.settings || r.summary;
+          userModifiedInDialog = true;
           fromDriverProperties = true;
           var propsMeta = { last_printer: pName };
           if (r.last_print_cfg && typeof r.last_print_cfg === "object") {
@@ -2377,7 +2488,9 @@
     document.getElementById("pr-btn-submit").addEventListener("click", function () {
       clearTimeout(previewTimer);
       clearTimeout(syncTimer);
+      clearTimeout(uiSyncTimer);
       pendingSync = null;
+      pendingUiSyncPayload = null;
       if (previewController) { try { previewController.abort(); } catch (_e) {} }
       if (loadController) { try { loadController.abort(); } catch (_e) {} }
       var btn = this;
@@ -2450,37 +2563,68 @@
       });
     });
 
-    // Discrete geometry / pagination controls -> instant 0 ms preview refresh
+    // Discrete geometry / pagination controls -> instant 0 ms preview refresh + session sync
     [
       "pr-subset", "pr-reverse", "pr-by-pdf", "pr-poster-marks",
       "pr-multi-n", "pr-multi-order", "pr-multi-frames", "pr-multi-autorot",
       "pr-bk-sub", "pr-bk-bind", "pr-bk-crops"
     ].forEach(function (id) {
       var el = document.getElementById(id);
-      if (el) el.addEventListener("change", function () { refreshPreview(true); });
+      if (el) el.addEventListener("change", function () {
+        enqueueSessionUiSync(false, false);
+        refreshPreview(true);
+      });
     });
     document.querySelectorAll('input[name="pr-range"], input[name="pr-sz"]').forEach(function (el) {
-      el.addEventListener("change", function () { refreshPreview(true); });
+      el.addEventListener("change", function () {
+        enqueueSessionUiSync(false, false);
+        refreshPreview(true);
+      });
     });
 
-    // Typed numeric / text inputs -> 70 ms debounced preview refresh
+    // Typed numeric / text inputs -> 70 ms debounced preview refresh + session sync
     ["pr-pages-expr", "pr-scale-pct", "pr-tile-scale", "pr-overlap", "pr-m-cols", "pr-m-rows", "pr-bk-copies"].forEach(function (id) {
       var el = document.getElementById(id);
       if (!el) return;
-      var deb = function () { refreshPreview(false); };
+      var deb = function () {
+        enqueueSessionUiSync(false, false);
+        refreshPreview(false);
+      };
       el.addEventListener("input", deb);
       el.addEventListener("change", deb);
     });
 
-    if (ctx.printersCache && Array.isArray(ctx.printersCache.printers) && ctx.printersCache.printers.length > 0) {
-      seedFromPrintersPayload(ctx.printersCache, false);
-    } else {
-      ctx.api("GET", "/api/printers").then(function (res) {
-        if (!isModalAlive()) return;
-        if (typeof ctx.setPrintersCache === "function") ctx.setPrintersCache(res);
-        seedFromPrintersPayload(res, false);
-      }).catch(function () { refreshPreview(true); });
+    function printersSyncSignature(res) {
+      if (!res) return "";
+      var lp = res.last_printer || res.default_printer || "";
+      var cs = (res.cached_settings && lp) ? res.cached_settings[lp] : null;
+      return JSON.stringify({
+        lp: lp,
+        lcfg: res.last_print_cfg || null,
+        cs: cs || null
+      });
     }
+
+    var seededSig = "";
+    if (ctx.printersCache && Array.isArray(ctx.printersCache.printers) && ctx.printersCache.printers.length > 0) {
+      seededSig = printersSyncSignature(ctx.printersCache);
+      seedFromPrintersPayload(ctx.printersCache, false);
+    }
+    // Always reconcile with live server session state (after any prior tab's in-flight sync finishes)
+    Promise.resolve(lastGlobalPrintSyncPromise).catch(function () { return null; }).then(function () {
+      if (!isModalAlive()) return null;
+      return ctx.api("GET", "/api/printers");
+    }).then(function (res) {
+      if (!res || !res.ok || !isModalAlive()) return;
+      if (typeof ctx.setPrintersCache === "function") ctx.setPrintersCache(res);
+      var liveSig = printersSyncSignature(res);
+      if (!userModifiedInDialog && (!seededSig || liveSig !== seededSig)) {
+        activePrinterName = "";
+        seedFromPrintersPayload(res, false);
+      }
+    }).catch(function () {
+      if (!seededSig && isModalAlive()) refreshPreview(true);
+    });
   }
 
   // -------------------------------------------------------------------------

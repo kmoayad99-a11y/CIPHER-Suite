@@ -2117,6 +2117,7 @@
   }
 
   function syncDocsList(selectId) {
+    var prevActiveId = state.activeDocId;
     return api("GET", "/api/docs").then(function (r) {
       state.docs = r.docs || [];
       state.recent = r.recent || [];
@@ -2127,6 +2128,11 @@
         state.activeDocId = state.docs.length > 0 ? state.docs[0].doc_id : null;
       } else if (!state.activeDocId && state.docs.length > 0) {
         state.activeDocId = state.docs[0].doc_id;
+      }
+      if (selectId && selectId !== prevActiveId) {
+        state.currentPage = 1;
+        state.selectedPages = [1];
+        state.lastSelectedPage = 1;
       }
       if (state.activeDocId) {
         return loadActiveDocInfo(state.activeDocId).then(function () {
@@ -2667,7 +2673,7 @@
       curSheetImg = state.thumbImgs[state.currentPage] || null;
       state.activeDocInfo.current_page = state.currentPage;
     }
-    return {
+    var ctx = {
       doc: state.activeDocInfo,
       allDocs: state.docs,
       presets: state.presets,
@@ -2676,7 +2682,6 @@
       pageImg: curSheetImg,
       api: api,
       setPresets: setPresets,
-      printersCache: state.printersCache,
       setPrintersCache: function (c) { state.printersCache = c; },
       pickTempPdfs: pickTempPdfs,
       saveDirectorySplit: saveDirectorySplit,
@@ -2687,6 +2692,12 @@
       syncDocs: syncDocsList,
       runOp: runOp
     };
+    Object.defineProperty(ctx, "printersCache", {
+      get: function () { return state.printersCache; },
+      set: function (c) { state.printersCache = c; },
+      enumerable: true
+    });
+    return ctx;
   }
 
   function printCurrentDoc() {
@@ -2941,6 +2952,7 @@
 
   var heartbeatFailures = 0;
   var heartbeatSyncInFlight = false;
+  var heartbeatPendingResync = false;
 
   function sendHeartbeat() {
     fetch("/api/heartbeat", { method: "POST" })
@@ -2959,16 +2971,31 @@
             heartbeatSyncInFlight = true;
             syncDocsList(r.external_open_doc_id || srvIds[srvIds.length - 1]).finally(function () {
               heartbeatSyncInFlight = false;
+              if (heartbeatPendingResync) {
+                heartbeatPendingResync = false;
+                sendHeartbeat();
+              }
             });
           }
           return;
         }
-        if ((r.external_open_seq > lastExternalOpenSeq || (missingFromUi && srvIds.length > 0)) && !heartbeatSyncInFlight) {
+        var needsSync = (r.external_open_seq > lastExternalOpenSeq || (missingFromUi && srvIds.length > 0));
+        if (needsSync && heartbeatSyncInFlight) {
+          heartbeatPendingResync = true;
+          return;
+        }
+        if (needsSync && !heartbeatSyncInFlight) {
           var nextSeq = r.external_open_seq;
           heartbeatSyncInFlight = true;
           syncDocsList(r.external_open_doc_id || (srvIds.length > 0 ? srvIds[srvIds.length - 1] : null))
             .then(function () { lastExternalOpenSeq = nextSeq; })
-            .finally(function () { heartbeatSyncInFlight = false; });
+            .finally(function () {
+              heartbeatSyncInFlight = false;
+              if (heartbeatPendingResync) {
+                heartbeatPendingResync = false;
+                sendHeartbeat();
+              }
+            });
         }
       })
       .catch(function () {

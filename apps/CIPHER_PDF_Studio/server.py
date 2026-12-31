@@ -308,7 +308,15 @@ def _win32_file_dialog(mode: str, title: str, default_name: str = "output.pdf") 
         else:
             base_dir = parts[0]
             paths = [os.path.join(base_dir, fn) for fn in parts[1:]]
-        paths = [os.path.abspath(p) for p in paths if os.path.isfile(p)]
+        def _exists_file(p: str) -> bool:
+            if os.path.isfile(p):
+                return True
+            if os.name == "nt" and len(p) >= 240:
+                lp = ("\\\\?\\UNC\\" + p[2:]) if p.startswith("\\\\") else ("\\\\?\\" + os.path.abspath(p))
+                return os.path.isfile(lp)
+            return False
+
+        paths = [os.path.abspath(p) for p in paths if _exists_file(p)]
         if not paths:
             return {"cancelled": True, "paths": [], "path": ""}
         return {"cancelled": False, "paths": paths, "path": paths[0]}
