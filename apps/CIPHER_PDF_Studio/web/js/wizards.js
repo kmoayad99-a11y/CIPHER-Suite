@@ -1747,7 +1747,7 @@
       '</div>',
       '<span id="pr-warn-msg" style="flex:1;color:#fca5a5;font-size:12px"></span>' +
       '<button type="button" id="pr-btn-cancel" class="btn-secondary">إلغاء</button>' +
-      '<button type="button" id="pr-btn-submit" class="btn-primary">🖨 طباعة الآن</button>',
+      '<button type="button" id="pr-btn-submit" class="btn-primary" title="إرسال الأمر للطابعة (Enter)">🖨 طباعة الآن (Enter)</button>',
       "print"
     );
 
@@ -2350,7 +2350,33 @@
       }
     }
 
+    function onPrintKeyDown(e) {
+      if (!isModalAlive()) {
+        window.removeEventListener("keydown", onPrintKeyDown, true);
+        return;
+      }
+      if (
+        (e.key !== "Enter" && e.code !== "Enter" && e.code !== "NumpadEnter") ||
+        e.altKey || e.shiftKey || e.ctrlKey || e.metaKey || e.isComposing || e.repeat
+      ) {
+        return;
+      }
+      var target = e.target;
+      if (target && target.id && (target.id === "pr-btn-cancel" || target.id === "modal-close")) {
+        return;
+      }
+      var propsBtn = document.getElementById("pr-props-btn");
+      var submitBtn = document.getElementById("pr-btn-submit");
+      if (!submitBtn || submitBtn.disabled || !printerSel || printerSel.disabled || !printerSel.value) return;
+      if (propsBtn && propsBtn.disabled) return;
+      e.preventDefault();
+      e.stopPropagation();
+      submitBtn.click();
+    }
+    window.addEventListener("keydown", onPrintKeyDown, true);
+
     function abortDialogRequests() {
+      window.removeEventListener("keydown", onPrintKeyDown, true);
       clearTimeout(previewTimer);
       flushPendingSync();
       if (previewController) { try { previewController.abort(); } catch (_e) {} }
@@ -2528,7 +2554,7 @@
       }).finally(function () {
         if (document.body.contains(btn)) {
           btn.disabled = false;
-          btn.textContent = "🖨 طباعة الآن";
+          btn.textContent = "🖨 طباعة الآن (Enter)";
         }
       });
     });
